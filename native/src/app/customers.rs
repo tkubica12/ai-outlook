@@ -77,6 +77,22 @@ struct Cached {
     view: Arc<Overview>,
 }
 
+pub(super) struct MsxActivityDialog {
+    pub(super) draft: model::ActivityDraft,
+    pub(super) submitting: Option<u64>,
+    pub(super) error: Option<String>,
+    pub(super) result: Option<tomlook::msx::dataverse::CreateActivityResult>,
+}
+
+pub(super) struct MsxMilestoneDialog {
+    pub(super) draft: model::MilestoneDraft,
+    pub(super) opportunities: Vec<model::OpportunityRow>,
+    pub(super) team: Vec<model::TeamMemberRow>,
+    pub(super) submitting: Option<u64>,
+    pub(super) error: Option<String>,
+    pub(super) result: Option<tomlook::msx::dataverse::CreateMilestoneResult>,
+}
+
 #[derive(Default)]
 pub(super) struct CustomersUi {
     pub(super) open: bool,
@@ -85,6 +101,8 @@ pub(super) struct CustomersUi {
     pub(super) selected: Option<String>,
     pub(super) filter: String,
     pub(super) confirm: Option<ConfirmDraft>,
+    pub(super) activity_dialog: Option<MsxActivityDialog>,
+    pub(super) milestone_dialog: Option<MsxMilestoneDialog>,
     request_id: u64,
     /// Background MSX suggestions for unconfirmed organizations by organization key.
     pub(super) tips: BTreeMap<String, Lookup>,
@@ -114,6 +132,9 @@ enum CardAction {
     Exclude,
     Reset,
     Organization(Box<OrganizationAction>),
+    RefreshMsx(model::Customer),
+    CreateActivity(String, model::MilestoneRow),
+    CreateMilestone(String, Vec<model::OpportunityRow>, Vec<model::TeamMemberRow>),
 }
 
 /// One click on an unconfirmed organization.
@@ -561,6 +582,127 @@ impl Tomlook {
         }
     }
 
+    pub(super) fn receive_msx_activity(
+        &mut self,
+        id: u64,
+        customer: String,
+        result: Result<tomlook::msx::dataverse::CreateActivityResult, String>,
+    ) {
+        let Some(dialog) = &mut self.customers.activity_dialog else {
+            return;
+        };
+        if dialog.submitting != Some(id) {
+            return;
+        }
+        dialog.submitting = None;
+        match result {
+            Ok(created) => {
+                dialog.error = None;
+                dialog.result = Some(created);
+                if let Some(target) = self.customer_book().customers.get(&customer).cloned() {
+                    self.refresh_customer_msx(&target);
+                }
+            }
+            Err(error) => {
+                dialog.error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn receive_msx_milestone(
+        &mut self,
+        id: u64,
+        customer: String,
+        result: Result<tomlook::msx::dataverse::CreateMilestoneResult, String>,
+    ) {
+        let Some(dialog) = &mut self.customers.milestone_dialog else {
+            return;
+        };
+        if dialog.submitting != Some(id) {
+            return;
+        }
+        dialog.submitting = None;
+        match result {
+            Ok(created) => {
+                dialog.error = None;
+                dialog.result = Some(created);
+                if let Some(target) = self.customer_book().customers.get(&customer).cloned() {
+                    self.refresh_customer_msx(&target);
+                }
+            }
+            Err(error) => {
+                dialog.error = Some(error);
+            }
+        }
+    }
+
+    fn event_insights_summary(&self, event: &Event) -> Option<String> {
+        let language = self.preferences.language;
+        let selected_briefing = self
+            .selected
+            .and_then(|index| self.calendar.events.get(index))
+            .filter(|selected| selected.id == event.id)
+            .and_then(|_| self.briefing.clone());
+        let payload = self.customer_notes_payload(event).or(selected_briefing)?;
+        let localized = language
+            .insight(&payload)
+            .filter(|v| v["summary"].as_str().is_some_and(|s| !s.trim().is_empty()))
+            .unwrap_or(&payload);
+        localized["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn open_msx_activity_dialog(
+        &mut self,
+        customer_id: &str,
+        milestone: &model::MilestoneRow,
+        event: Option<&Event>,
+    ) {
+        let summary = event.and_then(|ev| self.event_insights_summary(ev));
+        let today = self.customers_now().date_naive();
+        if let Some(draft) =
+            model::draft_msx_activity(customer_id, milestone, event, summary.as_deref(), today)
+        {
+            self.customers.activity_dialog = Some(MsxActivityDialog {
+                draft,
+                submitting: None,
+                error: None,
+                result: None,
+            });
+        }
+    }
+
+    fn open_msx_milestone_dialog(
+        &mut self,
+        customer_id: &str,
+        opportunities: Vec<model::OpportunityRow>,
+        team: Vec<model::TeamMemberRow>,
+        preferred_opportunity_id: Option<&str>,
+        event: Option<&Event>,
+    ) {
+        let today = self.customers_now().date_naive();
+        if let Some(draft) = model::draft_poc_milestone(
+            customer_id,
+            &opportunities,
+            &team,
+            preferred_opportunity_id,
+            event,
+            today,
+        ) {
+            self.customers.milestone_dialog = Some(MsxMilestoneDialog {
+                draft,
+                opportunities,
+                team,
+                submitting: None,
+                error: None,
+                result: None,
+            });
+        }
+    }
+
     /// Why communication research cannot start now; `None` when it can.
     fn customer_research_blocker(&self, customer: &str) -> Option<&'static str> {
         if self.preview {
@@ -770,15 +912,187 @@ impl Tomlook {
                                     }
                                 });
                                 match &customer.msx {
-                                    Some(msx) => ui.weak(language.text(&format!("MSX: {}", msx.name))),
-                                    None => ui.weak(language.text(kind_note(customer))),
-                                };
+                                    Some(msx) => {
+                                        let mut line = format!("MSX: {}", msx.name);
+                                        if let Some(tpid) = &msx.tpid {
+                                            line.push_str(&format!(" · TPID {tpid}"));
+                                        }
+                                        ui.weak(language.text(&line));
+                                    }
+                                    None => {
+                                        ui.weak(language.text(kind_note(customer)));
+                                    }
+                                }
                                 if !people.is_empty() {
                                     ui.label(RichText::new(names(people)).small());
+                                }
+                                let snapshot = self.customer_snapshot(&book, customer);
+                                let msx_running = self
+                                    .customers
+                                    .msx_running
+                                    .as_ref()
+                                    .is_some_and(|(cid, _)| cid == id);
+                                let can_write_msx = !self.preview
+                                    && self.preferences.msx_enabled
+                                    && self.msx_connected();
+                                if customer.msx.is_some()
+                                    && self.customer_msx_blocker(customer).is_none()
+                                    && !msx_running
+                                    && !self.customers.msx_refreshed.contains(id)
+                                    && snapshot.as_ref().is_none_or(|snap| {
+                                        chrono::Utc::now() - snap.retrieved_at
+                                            > chrono::Duration::minutes(MSX_STALE_MINUTES)
+                                    })
+                                    && action.is_none()
+                                {
+                                    action = Some(CardAction::RefreshMsx(customer.clone()));
+                                }
+                                let mut create_milestone_data = None;
+                                if let Some(snap) = &snapshot
+                                    && let model::Dataverse::Loaded {
+                                        top_parent,
+                                        opportunities,
+                                        milestones,
+                                        team_members,
+                                        ..
+                                    } = &snap.dataverse
+                                {
+                                    if let Some(parent) = top_parent
+                                        && customer
+                                            .msx
+                                            .as_ref()
+                                            .is_none_or(|m| !m.id.eq_ignore_ascii_case(&parent.id))
+                                    {
+                                        ui.label(
+                                            RichText::new(language.text(&format!(
+                                                "Top parent: {}",
+                                                parent.name
+                                            )))
+                                            .small()
+                                            .weak(),
+                                        );
+                                    }
+                                    let today = self.customers_now().date_naive();
+                                    let top = model::top_relevant_milestones(
+                                        milestones,
+                                        Some(&event.title),
+                                        today,
+                                        model::TOP_MILESTONES,
+                                    );
+                                    if !top.is_empty() {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(language.text("Top 5 relevant milestones"))
+                                                .small()
+                                                .strong(),
+                                        );
+                                        for row in top {
+                                            let row_id = row.id.clone().unwrap_or_else(|| row.name.clone());
+                                            ui.push_id(("card-ms", &row_id), |ui| {
+                                                let resp = ui
+                                                    .horizontal_wrapped(|ui| {
+                                                        if can_write_msx
+                                                            && row.id.is_some()
+                                                            && ui
+                                                                .small_button("+")
+                                                                .on_hover_text(language.text(
+                                                                    "Create MSX activity from this meeting",
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            action = Some(CardAction::CreateActivity(
+                                                                id.clone(),
+                                                                row.clone(),
+                                                            ));
+                                                        }
+                                                        let label_resp = match row.url.as_deref().filter(
+                                                            |url| tomlook::evidence::safe_source_url(url),
+                                                        ) {
+                                                            Some(url) => ui.hyperlink_to(
+                                                                RichText::new(&row.name).small(),
+                                                                url,
+                                                            ),
+                                                            None => ui.label(
+                                                                RichText::new(&row.name).small(),
+                                                            ),
+                                                        };
+                                                        if let Some(due) = row.due {
+                                                            ui.label(
+                                                                RichText::new(day_label(due, language))
+                                                                    .small()
+                                                                    .weak(),
+                                                            );
+                                                        }
+                                                        if let Some(workload) = &row.workload {
+                                                            ui.label(
+                                                                RichText::new(workload).small().weak(),
+                                                            );
+                                                        }
+                                                        if row.my_task == Some(true) {
+                                                            chip(ui, &language.text("My task: yes"), accent);
+                                                        }
+                                                        label_resp
+                                                    })
+                                                    .inner;
+                                                resp.context_menu(|ui| {
+                                                    if can_write_msx && row.id.is_some() {
+                                                        if ui
+                                                            .button(language.text("Create MSX activity..."))
+                                                            .clicked()
+                                                        {
+                                                            action = Some(CardAction::CreateActivity(
+                                                                id.clone(),
+                                                                row.clone(),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                    } else {
+                                                        ui.weak(language.text(
+                                                            "Sign in to MSX to create activities",
+                                                        ));
+                                                    }
+                                                    if let Some(url) = row.url.as_deref().filter(
+                                                        |url| tomlook::evidence::safe_source_url(url),
+                                                    ) && ui.button(language.text("Open in MSX")).clicked()
+                                                    {
+                                                        let _ = tomlook::browser::open(url);
+                                                        ui.close();
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }
+                                    if can_write_msx
+                                        && opportunities.iter().any(|opp| opp.id.is_some())
+                                    {
+                                        create_milestone_data =
+                                            Some((opportunities.clone(), team_members.clone()));
+                                    }
+                                } else if msx_running {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(language.text("Loading MSX...")).small().weak(),
+                                        );
+                                    });
                                 }
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.small_button(language.text("Customer timeline")).clicked() {
                                         action = Some(CardAction::Open(id.clone()));
+                                    }
+                                    if let Some((opps, team)) = create_milestone_data
+                                        && ui
+                                            .small_button(language.text("+ New PoC milestone..."))
+                                            .on_hover_text(language.text(
+                                                "Create a PoC/Pilot milestone under an opportunity and optionally transfer to STU",
+                                            ))
+                                            .clicked()
+                                    {
+                                        action = Some(CardAction::CreateMilestone(
+                                            id.clone(),
+                                            opps,
+                                            team,
+                                        ));
                                     }
                                     if several
                                         && !*pinned
@@ -837,6 +1151,13 @@ impl Tomlook {
         match action {
             Some(CardAction::Open(id)) => self.open_customers(Some(id), Some(event.id.clone())),
             Some(CardAction::Organization(chosen)) => self.apply_organization(*chosen),
+            Some(CardAction::RefreshMsx(customer)) => self.refresh_customer_msx(&customer),
+            Some(CardAction::CreateActivity(customer_id, milestone)) => {
+                self.open_msx_activity_dialog(&customer_id, &milestone, Some(event));
+            }
+            Some(CardAction::CreateMilestone(customer_id, opportunities, team)) => {
+                self.open_msx_milestone_dialog(&customer_id, opportunities, team, None, Some(event));
+            }
             Some(CardAction::Pin(id)) => self.command(Command::Customer(CustomerCommand::Choose(Box::new(
                 model::Override::new(&account, event, Some(id), now),
             )))),
@@ -1506,6 +1827,8 @@ impl Tomlook {
 
     pub(super) fn customers_window(&mut self, context: &egui::Context) {
         self.confirm_customer_dialog(context);
+        self.msx_activity_dialog(context);
+        self.msx_milestone_dialog(context);
         if !self.customers.open {
             return;
         }
@@ -2055,6 +2378,21 @@ impl Tomlook {
         );
         let mut open_msx = false;
         let mut link = false;
+        let mut create_activity: Option<model::MilestoneRow> = None;
+        let mut create_milestone: Option<(
+            Vec<model::OpportunityRow>,
+            Vec<model::TeamMemberRow>,
+            Option<String>,
+        )> = None;
+        let can_write_msx = !self.preview && self.preferences.msx_enabled && self.msx_connected();
+        let today = self.customers_now().date_naive();
+        let focus_event = self
+            .customers
+            .focus
+            .as_deref()
+            .and_then(|id| self.calendar.event_index(id))
+            .map(|index| self.calendar.events[index].clone());
+        let focus_topic = focus_event.as_ref().map(|ev| ev.title.as_str());
         card(ui, accent, "MSX", None, |ui| {
             let warn = ui.visuals().warn_fg_color;
             match &state {
@@ -2104,6 +2442,7 @@ impl Tomlook {
             }
             match &snapshot.dataverse {
                 model::Dataverse::Loaded {
+                    top_parent,
                     opportunities,
                     opportunities_truncated,
                     milestones,
@@ -2111,65 +2450,209 @@ impl Tomlook {
                     tasks,
                     tasks_note,
                     sources,
+                    team_members,
                 } => {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.strong(language.text("Open opportunities"));
-                        ui.weak(opportunities.len().to_string());
-                    });
-                    for row in opportunities.iter().take(10) {
+                    if let Some(parent) = top_parent {
                         ui.horizontal_wrapped(|ui| {
-                            match row.url.as_deref().filter(|url| tomlook::evidence::safe_source_url(url)) {
+                            ui.weak(language.text("Top parent:"));
+                            match parent
+                                .url
+                                .as_deref()
+                                .filter(|url| tomlook::evidence::safe_source_url(url))
+                            {
                                 Some(url) => {
-                                    ui.hyperlink_to(&row.name, url);
+                                    ui.hyperlink_to(&parent.name, url);
                                 }
                                 None => {
-                                    ui.label(&row.name);
+                                    ui.label(&parent.name);
                                 }
                             }
-                            if let Some(stage) = &row.stage {
-                                ui.weak(stage);
+                            if let Some(tpid) = &parent.tpid {
+                                ui.weak(format!("TPID {tpid}"));
                             }
-                            if let Some(close) = row.close {
-                                ui.weak(format!("{} {}", language.text("Estimated close"), day_label(close, language)));
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(language.text("Open opportunities"));
+                        ui.weak(opportunities.len().to_string());
+                        if can_write_msx
+                            && opportunities.iter().any(|opp| opp.id.is_some())
+                            && ui
+                                .small_button(language.text("+ New PoC milestone..."))
+                                .on_hover_text(language.text(
+                                    "Create a PoC/Pilot milestone under an opportunity and optionally transfer to STU",
+                                ))
+                                .clicked()
+                        {
+                            create_milestone =
+                                Some((opportunities.clone(), team_members.clone(), None));
+                        }
+                    });
+                    for row in opportunities.iter().take(10) {
+                        let resp = ui
+                            .horizontal_wrapped(|ui| {
+                                let label = match row
+                                    .url
+                                    .as_deref()
+                                    .filter(|url| tomlook::evidence::safe_source_url(url))
+                                {
+                                    Some(url) => ui.hyperlink_to(&row.name, url),
+                                    None => ui.label(&row.name),
+                                };
+                                if let Some(stage) = &row.stage {
+                                    ui.weak(stage);
+                                }
+                                if let Some(close) = row.close {
+                                    ui.weak(format!(
+                                        "{} {}",
+                                        language.text("Estimated close"),
+                                        day_label(close, language)
+                                    ));
+                                }
+                                if let Some(owner) = &row.owner {
+                                    ui.weak(language.text(&format!("Owner: {owner}")));
+                                }
+                                label
+                            })
+                            .inner;
+                        resp.context_menu(|ui| {
+                            if can_write_msx
+                                && let Some(opp_id) = &row.id
+                                && ui
+                                    .button(language.text("Create PoC milestone..."))
+                                    .clicked()
+                            {
+                                create_milestone = Some((
+                                    opportunities.clone(),
+                                    team_members.clone(),
+                                    Some(opp_id.clone()),
+                                ));
+                                ui.close();
                             }
-                            if let Some(owner) = &row.owner {
-                                ui.weak(language.text(&format!("Owner: {owner}")));
+                            if let Some(url) = row
+                                .url
+                                .as_deref()
+                                .filter(|url| tomlook::evidence::safe_source_url(url))
+                                && ui.button(language.text("Open in MSX")).clicked()
+                            {
+                                let _ = tomlook::browser::open(url);
+                                ui.close();
                             }
                         });
                     }
                     if let Some(note) = model::list_note(opportunities.len(), *opportunities_truncated) {
                         ui.weak(language.text(note));
                     }
+                    let top = model::top_relevant_milestones(
+                        milestones,
+                        focus_topic,
+                        today,
+                        model::TOP_MILESTONES,
+                    );
+                    let mut render_milestone_row =
+                        |ui: &mut egui::Ui, row: &model::MilestoneRow, salt: &str| {
+                            let row_key = row.id.as_deref().unwrap_or(row.name.as_str());
+                            ui.push_id((salt, row_key), |ui| {
+                                let label = ui
+                                    .horizontal_wrapped(|ui| {
+                                        if can_write_msx
+                                            && row.id.is_some()
+                                            && ui
+                                                .small_button("+")
+                                                .on_hover_text(language.text(
+                                                    "Create MSX activity from this meeting",
+                                                ))
+                                                .clicked()
+                                        {
+                                            create_activity = Some(row.clone());
+                                        }
+                                        let link_resp = match row
+                                            .url
+                                            .as_deref()
+                                            .filter(|url| tomlook::evidence::safe_source_url(url))
+                                        {
+                                            Some(url) => ui.hyperlink_to(&row.name, url),
+                                            None => ui.label(&row.name),
+                                        };
+                                        let (my_label, color) = match row.my_task {
+                                            Some(true) => ("My task: yes", accent),
+                                            Some(false) => {
+                                                ("My task: no", ui.visuals().weak_text_color())
+                                            }
+                                            None => {
+                                                ("My task: unknown", ui.visuals().warn_fg_color)
+                                            }
+                                        };
+                                        chip(ui, &language.text(my_label), color);
+                                        if let Some(status) = &row.status {
+                                            ui.weak(status);
+                                        }
+                                        if let Some(due) = row.due {
+                                            ui.weak(format!(
+                                                "{} {}",
+                                                language.text("Due"),
+                                                day_label(due, language)
+                                            ));
+                                        }
+                                        if let Some(workload) = &row.workload {
+                                            ui.weak(workload);
+                                        }
+                                        if let Some(owner) = &row.owner {
+                                            ui.weak(language.text(&format!("Owner: {owner}")));
+                                        }
+                                        link_resp
+                                    })
+                                    .inner;
+                                label.context_menu(|ui| {
+                                    if can_write_msx && row.id.is_some() {
+                                        if ui
+                                            .button(language.text("Create MSX activity..."))
+                                            .clicked()
+                                        {
+                                            create_activity = Some(row.clone());
+                                            ui.close();
+                                        }
+                                    } else {
+                                        ui.weak(language.text(
+                                            "Sign in to MSX to create activities",
+                                        ));
+                                    }
+                                    if let Some(url) = row
+                                        .url
+                                        .as_deref()
+                                        .filter(|url| tomlook::evidence::safe_source_url(url))
+                                        && ui.button(language.text("Open in MSX")).clicked()
+                                    {
+                                        let _ = tomlook::browser::open(url);
+                                        ui.close();
+                                    }
+                                });
+                            });
+                        };
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.strong(language.text("Active future milestones"));
-                        ui.weak(milestones.len().to_string());
+                        ui.strong(language.text("Top 5 relevant milestones"));
+                        ui.weak(top.len().to_string());
                     });
-                    for row in milestones.iter().take(12) {
-                        ui.horizontal_wrapped(|ui| {
-                            match row.url.as_deref().filter(|url| tomlook::evidence::safe_source_url(url)) {
-                                Some(url) => {
-                                    ui.hyperlink_to(&row.name, url);
-                                }
-                                None => {
-                                    ui.label(&row.name);
-                                }
-                            }
-                            let (label, color) = match row.my_task {
-                                Some(true) => ("My task: yes", accent),
-                                Some(false) => ("My task: no", ui.visuals().weak_text_color()),
-                                None => ("My task: unknown", ui.visuals().warn_fg_color),
-                            };
-                            chip(ui, &language.text(label), color);
-                            if let Some(status) = &row.status {
-                                ui.weak(status);
-                            }
-                            if let Some(due) = row.due {
-                                ui.weak(format!("{} {}", language.text("Due"), day_label(due, language)));
-                            }
-                            if let Some(owner) = &row.owner {
-                                ui.weak(language.text(&format!("Owner: {owner}")));
+                    for row in &top {
+                        render_milestone_row(ui, row, "top-ms");
+                    }
+                    if top.is_empty() && !milestones.is_empty() {
+                        ui.weak(language.text(
+                            "No future AI/Apps/GitHub milestones matched your product filter.",
+                        ));
+                    }
+                    if milestones.len() > top.len() {
+                        egui::CollapsingHeader::new(language.text(&format!(
+                            "All active future milestones ({})",
+                            milestones.len()
+                        )))
+                        .id_salt("customer-msx-all-milestones")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for row in milestones.iter().take(20) {
+                                render_milestone_row(ui, row, "all-ms");
                             }
                         });
                     }
@@ -2246,6 +2729,469 @@ impl Tomlook {
         }
         if link {
             self.open_customer_editor(customer);
+        }
+        if let Some(milestone) = create_activity {
+            self.open_msx_activity_dialog(&customer.id, &milestone, focus_event.as_ref());
+        }
+        if let Some((opportunities, team, preferred)) = create_milestone {
+            self.open_msx_milestone_dialog(
+                &customer.id,
+                opportunities,
+                team,
+                preferred.as_deref(),
+                focus_event.as_ref(),
+            );
+        }
+    }
+
+    // ---------- MSX quick write dialogs ----------
+
+    fn msx_activity_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.customers.activity_dialog.take() else {
+            return;
+        };
+        let language = self.preferences.language;
+        let (mut open, mut submit, mut close) = (true, false, false);
+        let busy = dialog.submitting.is_some();
+        let done = dialog.result.is_some();
+        egui::Window::new(language.text("Create MSX activity"))
+            .id(Id::new("msx-create-activity"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+            .show(context, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(language.text("Milestone:"));
+                    ui.strong(&dialog.draft.milestone_name);
+                    if let Some(due) = dialog.draft.milestone_due {
+                        ui.weak(format!(
+                            "({} {})",
+                            language.text("Due"),
+                            day_label(due, language)
+                        ));
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some(created) = &dialog.result {
+                    ui.colored_label(
+                        self.accent(),
+                        language.text(if created.verified {
+                            "Activity created and verified in MSX."
+                        } else {
+                            "Activity created in MSX (read-back pending)."
+                        }),
+                    );
+                    ui.hyperlink_to(language.text("Open in MSX"), &created.url);
+                    ui.add_space(6.0);
+                    if ui.button(language.text("Close")).clicked() {
+                        close = true;
+                    }
+                    return;
+                }
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.label(language.text("Subject"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.draft.subject)
+                            .id(Id::new("msx-activity-subject"))
+                            .desired_width(440.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(language.text("Due date (YYYY-MM-DD)"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.draft.due)
+                                .id(Id::new("msx-activity-due"))
+                                .desired_width(110.0),
+                        );
+                    });
+                    if dialog.draft.clamped_to_milestone {
+                        ui.label(
+                            RichText::new(language.text(
+                                "Due date was adjusted to stay on or before the milestone due date.",
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    let current_type = tomlook::msx::dataverse::TASK_CATEGORIES
+                        .iter()
+                        .find(|(_, code)| *code == dialog.draft.task_category)
+                        .map(|(label, _)| *label)
+                        .unwrap_or("Architecture Design Session");
+                    egui::ComboBox::from_label(language.text("Activity type"))
+                        .selected_text(current_type)
+                        .show_ui(ui, |ui| {
+                            for (label, code) in tomlook::msx::dataverse::TASK_CATEGORIES {
+                                ui.selectable_value(&mut dialog.draft.task_category, *code, *label);
+                            }
+                        });
+                    let current_cat = tomlook::msx::dataverse::ACTIVITY_CATEGORIES
+                        .iter()
+                        .find(|(_, code)| *code == dialog.draft.activity_category)
+                        .map(|(label, _)| *label)
+                        .unwrap_or("Engagement - Remote");
+                    egui::ComboBox::from_label(language.text("Engagement category"))
+                        .selected_text(current_cat)
+                        .show_ui(ui, |ui| {
+                            for (label, code) in tomlook::msx::dataverse::ACTIVITY_CATEGORIES {
+                                ui.selectable_value(
+                                    &mut dialog.draft.activity_category,
+                                    *code,
+                                    *label,
+                                );
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(language.text("Duration (minutes)"));
+                        for mins in [120_u32, 180, 240, 360] {
+                            ui.selectable_value(
+                                &mut dialog.draft.duration_minutes,
+                                mins,
+                                format!("{mins}m ({}h)", mins / 60),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(language.text("Description"));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut dialog.draft.description)
+                            .id(Id::new("msx-activity-description"))
+                            .desired_rows(3)
+                            .desired_width(440.0),
+                    );
+                });
+                if let Some(error) = &dialog.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(ui.visuals().error_fg_color, language.text(error));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.spinner();
+                        ui.weak(language.text("Creating and verifying activity in MSX..."));
+                    } else {
+                        if ui
+                            .button(RichText::new(language.text("Create activity in MSX")).strong())
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui.button(language.text("Cancel")).clicked() {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if submit && !done && !busy {
+            match NaiveDate::parse_from_str(dialog.draft.due.trim(), "%Y-%m-%d") {
+                Ok(due) => {
+                    let req = tomlook::msx::dataverse::CreateActivityRequest {
+                        milestone_id: dialog.draft.milestone_id.clone(),
+                        milestone_name: dialog.draft.milestone_name.clone(),
+                        subject: dialog.draft.subject.clone(),
+                        description: dialog.draft.description.clone(),
+                        due,
+                        duration_minutes: dialog.draft.duration_minutes,
+                        task_category: dialog.draft.task_category,
+                        activity_category: dialog.draft.activity_category,
+                    };
+                    self.customers.request_id += 1;
+                    let id = self.customers.request_id;
+                    if self.ai_command(ai::Command::CreateMsxActivity {
+                        id,
+                        customer: dialog.draft.customer_id.clone(),
+                        request: Box::new(req),
+                    }) {
+                        dialog.submitting = Some(id);
+                        dialog.error = None;
+                    } else {
+                        dialog.error = Some(
+                            self.ai_error
+                                .take()
+                                .unwrap_or_else(|| "The AI worker is unavailable. Restart Tomlook.".into()),
+                        );
+                    }
+                }
+                Err(_) => {
+                    dialog.error = Some("Enter a valid due date as YYYY-MM-DD.".into());
+                }
+            }
+        }
+        if !close && open {
+            self.customers.activity_dialog = Some(dialog);
+        }
+    }
+
+    fn msx_milestone_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.customers.milestone_dialog.take() else {
+            return;
+        };
+        let language = self.preferences.language;
+        let (mut open, mut submit, mut close) = (true, false, false);
+        let busy = dialog.submitting.is_some();
+        let done = dialog.result.is_some();
+        let selected_opp = dialog
+            .opportunities
+            .iter()
+            .find(|opp| opp.id.as_deref() == Some(dialog.draft.opportunity_id.as_str()));
+        egui::Window::new(language.text("Create PoC/Pilot milestone in MSX"))
+            .id(Id::new("msx-create-milestone"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+            .show(context, |ui| {
+                if let Some(created) = &dialog.result {
+                    ui.colored_label(
+                        self.accent(),
+                        language.text(if created.created_by_verified {
+                            "PoC/Pilot milestone created and creator verified in MSX."
+                        } else {
+                            "PoC/Pilot milestone created in MSX."
+                        }),
+                    );
+                    if let Some(target) = &created.transferred_to {
+                        ui.label(language.text(&format!(
+                            "Ownership transferred and verified: {target}"
+                        )));
+                    }
+                    if let Some(err) = &created.transfer_error {
+                        ui.colored_label(ui.visuals().warn_fg_color, language.text(err));
+                    }
+                    ui.hyperlink_to(language.text("Open in MSX"), &created.url);
+                    ui.add_space(6.0);
+                    if ui.button(language.text("Close")).clicked() {
+                        close = true;
+                    }
+                    return;
+                }
+                ui.add_enabled_ui(!busy, |ui| {
+                    let opp_label = selected_opp
+                        .map(|opp| opp.name.as_str())
+                        .unwrap_or("Select opportunity");
+                    egui::ComboBox::from_label(language.text("Opportunity"))
+                        .width(340.0)
+                        .selected_text(opp_label)
+                        .show_ui(ui, |ui| {
+                            for opp in &dialog.opportunities {
+                                if let Some(opp_id) = &opp.id {
+                                    let suffix = opp
+                                        .stage
+                                        .as_deref()
+                                        .map(|s| format!(" ({s})"))
+                                        .unwrap_or_default();
+                                    ui.selectable_value(
+                                        &mut dialog.draft.opportunity_id,
+                                        opp_id.clone(),
+                                        format!("{}{suffix}", opp.name),
+                                    );
+                                }
+                            }
+                        });
+                    if selected_opp.is_some_and(model::is_non_azure_opportunity) {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            language.text(
+                                "This opportunity looks like D365/M365/Business Apps; prefer an Azure opportunity unless explicitly intended.",
+                            ),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.label(language.text("Milestone name"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.draft.name)
+                            .id(Id::new("msx-milestone-name"))
+                            .desired_width(460.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(language.text("Milestone date (YYYY-MM-DD)"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.draft.due)
+                                .id(Id::new("msx-milestone-due"))
+                                .desired_width(110.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(language.text("Monthly USD"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.draft.monthly_use)
+                                .id(Id::new("msx-milestone-usd"))
+                                .desired_width(80.0),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let workload_label = dialog
+                        .draft
+                        .workload
+                        .and_then(|code| {
+                            tomlook::msx::dataverse::WORKLOAD_OPTIONS
+                                .iter()
+                                .find(|(_, c)| *c == code)
+                                .map(|(l, _)| *l)
+                        })
+                        .unwrap_or("None");
+                    egui::ComboBox::from_label(language.text("Workload"))
+                        .width(340.0)
+                        .selected_text(workload_label)
+                        .show_ui(ui, |ui| {
+                            for (label, code) in tomlook::msx::dataverse::WORKLOAD_OPTIONS {
+                                ui.selectable_value(&mut dialog.draft.workload, Some(*code), *label);
+                            }
+                        });
+                    let region_label = tomlook::msx::dataverse::REGION_OPTIONS
+                        .iter()
+                        .find(|(_, c)| *c == dialog.draft.region)
+                        .map(|(l, _)| *l)
+                        .unwrap_or("Sweden Central");
+                    egui::ComboBox::from_label(language.text("Azure region"))
+                        .selected_text(region_label)
+                        .show_ui(ui, |ui| {
+                            for (label, code) in tomlook::msx::dataverse::REGION_OPTIONS {
+                                ui.selectable_value(&mut dialog.draft.region, *code, *label);
+                            }
+                        });
+                    ui.checkbox(
+                        &mut dialog.draft.capacity_other,
+                        language.text("Azure capacity type: Other"),
+                    );
+                    ui.add_space(4.0);
+                    let transfer_label = dialog
+                        .draft
+                        .transfer_to_id
+                        .as_deref()
+                        .and_then(|id| dialog.team.iter().find(|m| m.id == id))
+                        .map(|m| match &m.title {
+                            Some(t) => format!("{} ({t})", m.name),
+                            None => m.name.clone(),
+                        })
+                        .unwrap_or_else(|| {
+                            language.text("Keep owned by me (no transfer)").into_owned()
+                        });
+                    egui::ComboBox::from_label(language.text("Transfer ownership to STU"))
+                        .width(340.0)
+                        .selected_text(transfer_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut dialog.draft.transfer_to_id,
+                                None,
+                                language.text("Keep owned by me (no transfer)"),
+                            );
+                            for member in &dialog.team {
+                                let tag = if member.is_stu_candidate {
+                                    "[STU] "
+                                } else {
+                                    ""
+                                };
+                                let title = member
+                                    .title
+                                    .as_deref()
+                                    .map(|t| format!(" ({t})"))
+                                    .unwrap_or_default();
+                                ui.selectable_value(
+                                    &mut dialog.draft.transfer_to_id,
+                                    Some(member.id.clone()),
+                                    format!("{tag}{}{title}", member.name),
+                                );
+                            }
+                        });
+                    ui.label(
+                        RichText::new(language.text(
+                            "Defaults: POC/Pilot · On Track · Uncommitted. Creates under your identity, verifies createdby, then transfers ownership.",
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+                if let Some(error) = &dialog.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(ui.visuals().error_fg_color, language.text(error));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.spinner();
+                        ui.weak(language.text("Creating milestone and verifying in MSX..."));
+                    } else {
+                        let btn = if dialog.draft.transfer_to_id.is_some() {
+                            "Create milestone & transfer"
+                        } else {
+                            "Create milestone in MSX"
+                        };
+                        if ui
+                            .button(RichText::new(language.text(btn)).strong())
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui.button(language.text("Cancel")).clicked() {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if submit && !done && !busy {
+            let parsed_due = NaiveDate::parse_from_str(dialog.draft.due.trim(), "%Y-%m-%d");
+            let parsed_usd = dialog.draft.monthly_use.trim().parse::<f64>();
+            let opp_name = dialog
+                .opportunities
+                .iter()
+                .find(|opp| opp.id.as_deref() == Some(dialog.draft.opportunity_id.as_str()))
+                .map(|opp| opp.name.clone())
+                .unwrap_or_default();
+            match (parsed_due, parsed_usd) {
+                (Ok(due), Ok(monthly_use)) => {
+                    let transfer_to = dialog
+                        .draft
+                        .transfer_to_id
+                        .as_deref()
+                        .and_then(|id| dialog.team.iter().find(|m| m.id == id))
+                        .map(|m| tomlook::msx::dataverse::TransferTarget {
+                            id: m.id.clone(),
+                            name: m.name.clone(),
+                        });
+                    let req = tomlook::msx::dataverse::CreateMilestoneRequest {
+                        opportunity_id: dialog.draft.opportunity_id.clone(),
+                        opportunity_name: opp_name,
+                        name: dialog.draft.name.clone(),
+                        due,
+                        monthly_use,
+                        workload: dialog.draft.workload,
+                        region: dialog.draft.region,
+                        capacity_other: dialog.draft.capacity_other,
+                        transfer_to,
+                    };
+                    self.customers.request_id += 1;
+                    let id = self.customers.request_id;
+                    if self.ai_command(ai::Command::CreateMsxMilestone {
+                        id,
+                        customer: dialog.draft.customer_id.clone(),
+                        request: Box::new(req),
+                    }) {
+                        dialog.submitting = Some(id);
+                        dialog.error = None;
+                    } else {
+                        dialog.error = Some(
+                            self.ai_error
+                                .take()
+                                .unwrap_or_else(|| "The AI worker is unavailable. Restart Tomlook.".into()),
+                        );
+                    }
+                }
+                (Err(_), _) => {
+                    dialog.error = Some("Enter a valid milestone date as YYYY-MM-DD.".into());
+                }
+                (_, Err(_)) => {
+                    dialog.error = Some("Enter a valid monthly USD amount (e.g. 500).".into());
+                }
+            }
+        }
+        if !close && open {
+            self.customers.milestone_dialog = Some(dialog);
         }
     }
 

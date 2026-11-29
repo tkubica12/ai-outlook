@@ -77,8 +77,76 @@ const CLOSED_MILESTONE: &[&str] = &[
     "closed",
     "duplicate",
     "hygiene",
+    "lost",
     "not pursued",
 ];
+const CLOSED_MILESTONE_CODES: &[i64] = &[861980003, 861980004, 861980005, 861980006];
+const EXCLUDED_MILESTONE_CATEGORIES: &[&str] = &[
+    "credit offer",
+    "partner reported acr",
+    "optimisation",
+    "optimization",
+    "isv/marketplace",
+    "isv/ marketplace",
+];
+const EXCLUDED_MILESTONE_CATEGORY_CODES: &[i64] = &[861980007, 861980006, 861980008, 725300001];
+const TOP_PARENTING_LEVEL: i64 = 861980000;
+
+/// Verified Dataverse choice values for MSX `task.msp_taskcategory`.
+pub const TASK_CATEGORIES: &[(&str, i64)] = &[
+    ("Architecture Design Session", 861980004),
+    ("Demo", 861980002),
+    ("Workshop", 861980001),
+    ("Technical Workshop", 606820007),
+    ("PoC/Pilot", 861980005),
+    ("L300+ Demo", 606820009),
+    ("Rapid Prototyping", 606820006),
+    ("Solution Whiteboarding", 606820008),
+    ("Briefing", 861980008),
+    ("Customer Engagement", 861980000),
+];
+/// Verified Dataverse choice values for MSX `task.msp_activitycategory` (NOT NULL).
+pub const ACTIVITY_CATEGORIES: &[(&str, i64)] = &[
+    ("Engagement - Remote", 861980001),
+    ("Engagement - Onsite", 861980000),
+    ("Engagement - Workshops / Hackathon", 861980002),
+    ("Engagement - Technical Prep", 861980003),
+];
+/// Verified Dataverse choice values for `msp_engagementmilestone.msp_workload` (AI / Apps / GitHub + supporting DB).
+pub const WORKLOAD_OPTIONS: &[(&str, i64)] = &[
+    ("AI: OpenAI Models (Standard)", 861980165),
+    ("AI: OpenAI Models (PTU)", 861980166),
+    ("AI: Anthropic Models", 100000001),
+    ("AI: Other Models", 861980195),
+    ("AI: Speech (Speech, Language, Translation etc.)", 606820005),
+    ("AI: AI Infra (GPUs)", 861980168),
+    ("Apps: Azure Container Apps (New AI Apps)", 606820007),
+    ("Apps: Azure Kubernetes Service (AKS) (New AI Apps)", 606820008),
+    ("Apps: App Service (New AI Apps)", 606820006),
+    ("Apps: APIM (AI Gateway)", 861980176),
+    ("Apps: Functions (New AI Apps)", 861980217),
+    ("Apps: Logic Apps (New AI Apps)", 861980219),
+    ("Dev: GitHub Copilot (Business, Enterprise)", 606820012),
+    ("Dev: GitHub Security", 861980218),
+    ("Dev: GitHub AI Credits", 100000018),
+    ("Data: Data Platform - Databases - Cosmos DB", 861980230),
+    ("Data: Data Platform - Databases - SQL", 606820053),
+];
+/// Verified Dataverse choice values for `msp_engagementmilestone.msp_milestonepreferredazureregion`.
+pub const REGION_OPTIONS: &[(&str, i64)] = &[
+    ("Sweden Central", 606820000),
+    ("Europe West", 861980001),
+    ("Europe North", 861980022),
+    ("Germany West Central", 861980052),
+    ("Poland Central", 606820003),
+];
+pub const MILESTONE_CATEGORY_POC: i64 = 861980000;
+pub const MILESTONE_STATUS_ON_TRACK: i64 = 861980000;
+pub const MILESTONE_COMMITMENT_UNCOMMITTED: i64 = 861980000;
+pub const MILESTONE_SOLUTION_AREA_CLOUD_AI: i64 = 861980000;
+pub const MILESTONE_WORKLOAD_AZURE: i64 = 861980000;
+pub const MILESTONE_CAPACITY_OTHER: &str = "861980032";
+pub const REGION_SWEDEN_CENTRAL: i64 = 606820000;
 
 /// A single-quoted SQL literal; quotes are doubled.
 pub fn sql_string(value: &str) -> String {
@@ -1026,6 +1094,7 @@ pub struct Opportunity {
     pub id: String,
     pub name: String,
     pub stage: Option<String>,
+    pub solution_area: Option<String>,
     pub estimated_close: Option<NaiveDate>,
     pub estimated_value: Option<f64>,
     pub owner: Option<Owner>,
@@ -1038,9 +1107,12 @@ pub(super) fn opportunity(row: &Value) -> Option<Opportunity> {
         url: record_url("opportunity", &id),
         id,
         name: text(row, "name")?,
-        stage: text(row, "stepname")
+        stage: text(row, "msp_activesalesstage")
+            .or_else(|| text(row, "stepname"))
             .or_else(|| formatted(row, "msp_salesstagecode"))
             .or_else(|| formatted(row, "salesstage")),
+        solution_area: formatted(row, "msp_solutionarea")
+            .or_else(|| text(row, "msp_solutionarea")),
         estimated_close: date(row, "estimatedclosedate"),
         estimated_value: number(row, "estimatedvalue"),
         owner: owner(row),
@@ -1054,8 +1126,14 @@ pub struct Milestone {
     pub due: Option<NaiveDate>,
     pub status: Option<String>,
     pub status_code: Option<i64>,
+    pub category: Option<String>,
+    pub category_code: Option<i64>,
+    pub monthly_use: Option<f64>,
+    pub monthly_use_base: Option<f64>,
+    pub commitment: Option<String>,
     pub workload: Option<String>,
     pub opportunity_id: Option<String>,
+    pub opportunity_name: Option<String>,
     pub owner: Option<Owner>,
     pub url: String,
 }
@@ -1071,20 +1149,98 @@ pub(super) fn milestone(row: &Value) -> Option<Milestone> {
         status_code: number(row, "msp_milestonestatus")
             .filter(|value| value.fract() == 0.0)
             .map(|value| value as i64),
+        category: formatted(row, "msp_milestonecategory"),
+        category_code: number(row, "msp_milestonecategory")
+            .filter(|value| value.fract() == 0.0)
+            .map(|value| value as i64),
+        monthly_use: number(row, "msp_monthlyuse"),
+        monthly_use_base: number(row, "msp_monthlyuse_base"),
+        commitment: formatted(row, "msp_commitmentrecommendation"),
         workload: formatted(row, "msp_workload").or_else(|| text(row, "msp_workload")),
         opportunity_id: guid(row, "msp_opportunityid"),
+        opportunity_name: formatted(row, "msp_opportunityid"),
         owner: owner(row),
     })
 }
 
-/// Completed, cancelled and hygiene milestones are excluded when their status label is known.
+/// Completed, cancelled, lost and hygiene milestones are excluded when their status is known.
 pub fn open_milestone(milestone: &Milestone) -> bool {
+    if milestone
+        .status_code
+        .is_some_and(|code| CLOSED_MILESTONE_CODES.contains(&code))
+    {
+        return false;
+    }
     milestone.status.as_ref().is_none_or(|status| {
         let status = status.to_ascii_lowercase();
         !CLOSED_MILESTONE
             .iter()
             .any(|closed| status.contains(closed))
     })
+}
+
+/// Excludes negative-value milestones and non-engagement categories (Credit Offer, Partner
+/// Reported ACR, Optimization, ISV/Marketplace).
+pub fn qualifying_milestone(milestone: &Milestone) -> bool {
+    if !open_milestone(milestone) {
+        return false;
+    }
+    if milestone.monthly_use.is_some_and(|value| value < 0.0)
+        || milestone.monthly_use_base.is_some_and(|value| value < 0.0)
+    {
+        return false;
+    }
+    if milestone
+        .category_code
+        .is_some_and(|code| EXCLUDED_MILESTONE_CATEGORY_CODES.contains(&code))
+    {
+        return false;
+    }
+    if let Some(category) = &milestone.category {
+        let lower = category.to_ascii_lowercase();
+        if EXCLUDED_MILESTONE_CATEGORIES
+            .iter()
+            .any(|excluded| lower.contains(excluded))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TopParent {
+    pub id: String,
+    pub name: String,
+    pub tpid: Option<String>,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TeamMember {
+    pub id: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub email: Option<String>,
+    pub is_stu_candidate: bool,
+}
+
+pub(super) fn is_stu_title(title: Option<&str>) -> bool {
+    let Some(title) = title else {
+        return false;
+    };
+    let lower = title.to_ascii_lowercase();
+    [
+        "specialist",
+        "stu",
+        "ssp",
+        "tsp",
+        "solution sales",
+        "technical specialist",
+        "cloud solution",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1109,7 +1265,7 @@ pub(super) fn owned_task(row: &Value, milestones: &BTreeSet<String>) -> Option<O
     });
     if regarding_type
         .as_ref()
-        .is_some_and(|kind| kind != "msp_engagementmilestone")
+        .is_some_and(|kind| kind != "msp_engagementmilestone" && kind != "10099")
     {
         return None;
     }
@@ -1144,9 +1300,64 @@ pub struct TaskCoverage {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AccountContext {
     pub account_id: String,
+    pub top_parent: Option<TopParent>,
     pub opportunities: Sourced<Vec<Opportunity>>,
     pub milestones: Sourced<Vec<Milestone>>,
     pub tasks: TaskCoverage,
+    pub team_members: Vec<TeamMember>,
+}
+
+/// Verified input for creating one MSX activity (`task`) linked to an engagement milestone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateActivityRequest {
+    pub milestone_id: String,
+    pub milestone_name: String,
+    pub subject: String,
+    pub description: String,
+    pub due: NaiveDate,
+    pub duration_minutes: u32,
+    pub task_category: i64,
+    pub activity_category: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateActivityResult {
+    pub id: String,
+    pub url: String,
+    pub subject: String,
+    pub due: NaiveDate,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferTarget {
+    pub id: String,
+    pub name: String,
+}
+
+/// Verified input for creating one PoC/Pilot MSX milestone under an open opportunity and
+/// optionally transferring its ownership to a verified STU specialist while preserving creator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateMilestoneRequest {
+    pub opportunity_id: String,
+    pub opportunity_name: String,
+    pub name: String,
+    pub due: NaiveDate,
+    pub monthly_use: f64,
+    pub workload: Option<i64>,
+    pub region: i64,
+    pub capacity_other: bool,
+    pub transfer_to: Option<TransferTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateMilestoneResult {
+    pub id: String,
+    pub url: String,
+    pub name: String,
+    pub created_by_verified: bool,
+    pub transferred_to: Option<String>,
+    pub transfer_error: Option<String>,
 }
 
 // ---------- reads ----------
@@ -1495,10 +1706,25 @@ impl Client {
         from: NaiveDate,
         until: NaiveDate,
     ) -> Result<AccountContext, String> {
+        self.account_context_for(account_id, None, from, until).await
+    }
+
+    /// Resolves the Top Parent and related child accounts for `account_id` / `tpid`, then reads
+    /// open opportunities, qualifying active future milestones, owned milestone tasks and
+    /// account-team STU specialist candidates.
+    pub async fn account_context_for(
+        &self,
+        account_id: &str,
+        tpid: Option<&str>,
+        from: NaiveDate,
+        until: NaiveDate,
+    ) -> Result<AccountContext, String> {
         let account = guid_literal(account_id)?;
+        let normalized_id = account.trim_matches('\'').to_owned();
         if until < from || (until - from).num_days() > 366 {
             return Err("Milestone window must cover 0 to 366 days".into());
         }
+        let (scope_ids, top_parent) = self.resolve_account_scope(&normalized_id, tpid).await;
         let opportunity_schema = self.table_schema("opportunity").await;
         let account_column = if opportunity_schema.known()
             && !opportunity_schema.has("parentaccountid")
@@ -1508,6 +1734,13 @@ impl Client {
         } else {
             "parentaccountid"
         };
+        let account_filter = |prefix: &str| {
+            scope_ids
+                .iter()
+                .map(|id| format!("{prefix}{account_column} = {}", sql_string(id)))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        };
         let columns = opportunity_schema.select(
             &["opportunityid", "name"],
             &[
@@ -1516,15 +1749,32 @@ impl Client {
                 "estimatedvalue",
                 "ownerid",
             ],
-            &["owneridname", "msp_salesstagecode"],
+            &[
+                "owneridname",
+                "msp_salesstagecode",
+                "msp_activesalesstage",
+                "msp_solutionarea",
+                "msp_solutionareaname",
+            ],
         );
         let sql = format!(
-            "SELECT TOP 50 {} FROM opportunity WHERE {account_column} = {account} AND statecode = 0 ORDER BY estimatedclosedate",
-            columns.join(", ")
+            "SELECT TOP 50 {} FROM opportunity WHERE ({}) AND statecode = 0 ORDER BY estimatedclosedate",
+            columns.join(", "),
+            account_filter("")
         );
         let (rows, source) = self.read("opportunity", sql, 50).await?;
+        let mut seen_opps = BTreeSet::new();
+        let opp_list = rows
+            .iter()
+            .filter_map(opportunity)
+            .filter(|opp| seen_opps.insert(opp.id.clone()))
+            .collect::<Vec<_>>();
+        let opp_names = opp_list
+            .iter()
+            .map(|opp| (opp.id.clone(), opp.name.clone()))
+            .collect::<BTreeMap<_, _>>();
         let opportunities = Sourced {
-            value: rows.iter().filter_map(opportunity).collect(),
+            value: opp_list,
             source,
         };
         let milestone_schema = self.table_schema("msp_engagementmilestone").await;
@@ -1538,14 +1788,26 @@ impl Client {
                     "msp_opportunityid",
                     "ownerid",
                 ],
-                &["msp_milestonestatusname", "msp_workloadname", "owneridname"],
+                &[
+                    "msp_milestonestatusname",
+                    "msp_milestonecategory",
+                    "msp_milestonecategoryname",
+                    "msp_monthlyuse",
+                    "msp_monthlyuse_base",
+                    "msp_commitmentrecommendation",
+                    "msp_commitmentrecommendationname",
+                    "msp_workloadname",
+                    "msp_opportunityidname",
+                    "owneridname",
+                ],
             )
             .into_iter()
             .map(|column| format!("msp_engagementmilestone.{column}"))
             .collect::<Vec<_>>();
         let sql = format!(
-            "SELECT TOP 100 {} FROM msp_engagementmilestone JOIN opportunity ON msp_engagementmilestone.msp_opportunityid = opportunity.opportunityid WHERE opportunity.{account_column} = {account} AND msp_engagementmilestone.statecode = 0 AND msp_engagementmilestone.msp_milestonedate >= {} AND msp_engagementmilestone.msp_milestonedate <= {} ORDER BY msp_engagementmilestone.msp_milestonedate",
+            "SELECT TOP 100 {} FROM msp_engagementmilestone JOIN opportunity ON msp_engagementmilestone.msp_opportunityid = opportunity.opportunityid WHERE ({}) AND opportunity.statecode <> 2 AND msp_engagementmilestone.statecode = 0 AND msp_engagementmilestone.msp_milestonedate >= {} AND msp_engagementmilestone.msp_milestonedate <= {} ORDER BY msp_engagementmilestone.msp_milestonedate",
             columns.join(", "),
+            account_filter("opportunity."),
             sql_string(&from.to_string()),
             sql_string(&until.to_string())
         );
@@ -1554,18 +1816,234 @@ impl Client {
         let milestones = rows
             .iter()
             .filter_map(milestone)
-            .filter(|milestone| open_milestone(milestone) && seen.insert(milestone.id.clone()))
+            .map(|mut item| {
+                if item.opportunity_name.is_none()
+                    && let Some(opp_id) = &item.opportunity_id
+                {
+                    item.opportunity_name = opp_names.get(opp_id).cloned();
+                }
+                item
+            })
+            .filter(|milestone| {
+                qualifying_milestone(milestone) && seen.insert(milestone.id.clone())
+            })
             .collect::<Vec<_>>();
         let tasks = self.owned_tasks(&milestones).await;
+        let team_members = self
+            .resolve_team_members(
+                &scope_ids,
+                &opportunities.value,
+                tasks.user.as_ref().map(|u| u.id.as_str()),
+            )
+            .await;
         Ok(AccountContext {
-            account_id: account.trim_matches('\'').to_owned(),
+            account_id: normalized_id,
+            top_parent,
             opportunities,
             milestones: Sourced {
                 value: milestones,
                 source,
             },
             tasks,
+            team_members,
         })
+    }
+
+    /// Resolves the Top Parent account and child accounts sharing the same TPID (or parent
+    /// account link). Always includes `account_id` first and falls back silently if the account
+    /// lookup is unavailable.
+    async fn resolve_account_scope(
+        &self,
+        account_id: &str,
+        hint_tpid: Option<&str>,
+    ) -> (Vec<String>, Option<TopParent>) {
+        let mut scope = vec![account_id.to_owned()];
+        let mut seen = BTreeSet::from([account_id.to_owned()]);
+        let schema = self.table_schema("account").await;
+        let columns = schema.select(
+            &["accountid", "name"],
+            &["parentaccountid"],
+            &[
+                "msp_mstopparentid",
+                "msp_tpid",
+                "msp_accounttpid",
+                "msp_parentinglevelcode",
+                "msp_parentinglevelcodename",
+            ],
+        );
+        let tpid_col = TPID_COLUMNS
+            .iter()
+            .find(|column| !schema.known() || schema.has(column))
+            .copied()
+            .unwrap_or("msp_mstopparentid");
+        let valid_tpid = |value: &str| {
+            !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
+        };
+        let mut resolved_tpid = hint_tpid
+            .map(str::trim)
+            .filter(|value| valid_tpid(value))
+            .map(str::to_owned);
+        let mut direct_parent = None::<String>;
+        let mut top_parent = None::<TopParent>;
+
+        let self_sql = format!(
+            "SELECT TOP 1 {} FROM account WHERE accountid = {}",
+            columns.join(", "),
+            sql_string(account_id)
+        );
+        if let Ok((rows, _)) = self.read("account", self_sql, 1).await
+            && let Some(row) = rows.first()
+        {
+            if resolved_tpid.is_none() {
+                resolved_tpid = TPID_COLUMNS
+                    .iter()
+                    .find_map(|col| text(row, col))
+                    .filter(|v| valid_tpid(v));
+            }
+            direct_parent = guid(row, "parentaccountid");
+            let is_top = number(row, "msp_parentinglevelcode")
+                .is_some_and(|v| v as i64 == TOP_PARENTING_LEVEL)
+                || formatted(row, "msp_parentinglevelcode")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("top"));
+            if is_top && let Some(name) = text(row, "name") {
+                top_parent = Some(TopParent {
+                    id: account_id.to_owned(),
+                    name,
+                    tpid: resolved_tpid.clone(),
+                    url: record_url("account", account_id),
+                });
+            }
+        }
+
+        if let Some(tpid) = &resolved_tpid {
+            let tpid_sql = format!(
+                "SELECT TOP 20 {} FROM account WHERE statecode = 0 AND {tpid_col} = {}",
+                columns.join(", "),
+                sql_string(tpid)
+            );
+            if let Ok((rows, _)) = self.read("account", tpid_sql, 20).await {
+                for row in &rows {
+                    let Some(id) = guid(row, "accountid") else {
+                        continue;
+                    };
+                    let is_top = number(row, "msp_parentinglevelcode")
+                        .is_some_and(|v| v as i64 == TOP_PARENTING_LEVEL)
+                        || formatted(row, "msp_parentinglevelcode")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("top"));
+                    if is_top && let Some(name) = text(row, "name") {
+                        top_parent = Some(TopParent {
+                            id: id.clone(),
+                            name,
+                            tpid: Some(tpid.clone()),
+                            url: record_url("account", &id),
+                        });
+                    }
+                    if scope.len() < 15 && seen.insert(id.clone()) {
+                        scope.push(id);
+                    }
+                }
+            }
+        }
+
+        if top_parent.is_none()
+            && let Some(parent_id) = direct_parent
+        {
+            if scope.len() < 15 && seen.insert(parent_id.clone()) {
+                scope.push(parent_id.clone());
+            }
+            let parent_sql = format!(
+                "SELECT TOP 1 {} FROM account WHERE accountid = {}",
+                columns.join(", "),
+                sql_string(&parent_id)
+            );
+            if let Ok((rows, _)) = self.read("account", parent_sql, 1).await
+                && let Some(row) = rows.first()
+                && let Some(name) = text(row, "name")
+            {
+                let parent_tpid = TPID_COLUMNS
+                    .iter()
+                    .find_map(|col| text(row, col))
+                    .filter(|v| valid_tpid(v))
+                    .or_else(|| resolved_tpid.clone());
+                top_parent = Some(TopParent {
+                    id: parent_id.clone(),
+                    name,
+                    tpid: parent_tpid,
+                    url: record_url("account", &parent_id),
+                });
+            }
+        }
+
+        (scope, top_parent)
+    }
+
+    /// Reads verified account-team members (plus opportunity owners as fallback candidates) so the
+    /// user can pick the responsible STU specialist explicitly before transferring a new milestone.
+    async fn resolve_team_members(
+        &self,
+        scope_ids: &[String],
+        opportunities: &[Opportunity],
+        current_user_id: Option<&str>,
+    ) -> Vec<TeamMember> {
+        let mut by_id = BTreeMap::<String, TeamMember>::new();
+        let regarding = scope_ids
+            .iter()
+            .take(5)
+            .map(|id| format!("team.regardingobjectid = {}", sql_string(id)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if !regarding.is_empty() {
+            let sql = format!(
+                "SELECT TOP 30 systemuser.systemuserid, systemuser.fullname, systemuser.title, systemuser.internalemailaddress FROM systemuser JOIN teammembership ON systemuser.systemuserid = teammembership.systemuserid JOIN team ON team.teamid = teammembership.teamid WHERE ({regarding}) AND systemuser.isdisabled = 0"
+            );
+            if let Ok((rows, _)) = self.read("systemuser, team, teammembership", sql, 30).await {
+                for row in &rows {
+                    let Some(id) = guid(row, "systemuserid") else {
+                        continue;
+                    };
+                    if current_user_id.is_some_and(|me| me.eq_ignore_ascii_case(&id)) {
+                        continue;
+                    }
+                    let Some(name) = text(row, "fullname") else {
+                        continue;
+                    };
+                    let title = text(row, "title");
+                    let is_stu = is_stu_title(title.as_deref());
+                    by_id.entry(id.clone()).or_insert(TeamMember {
+                        id,
+                        name,
+                        title,
+                        email: text(row, "internalemailaddress"),
+                        is_stu_candidate: is_stu,
+                    });
+                }
+            }
+        }
+        // Include verified opportunity owners not already in the account team as non-STU fallback
+        // choices (clearly labelled; never silently assumed to be the STU specialist).
+        for opp in opportunities {
+            if let Some(owner) = &opp.owner
+                && let (Some(id), Some(name)) = (&owner.id, &owner.name)
+                && current_user_id.is_none_or(|me| !me.eq_ignore_ascii_case(id))
+            {
+                by_id.entry(id.clone()).or_insert_with(|| TeamMember {
+                    id: id.clone(),
+                    name: name.clone(),
+                    title: Some("Opportunity owner".into()),
+                    email: None,
+                    is_stu_candidate: false,
+                });
+            }
+        }
+        let mut members = by_id.into_values().collect::<Vec<_>>();
+        members.sort_by(|left, right| {
+            right
+                .is_stu_candidate
+                .cmp(&left.is_stu_candidate)
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
+        members.truncate(25);
+        members
     }
 
     async fn owned_tasks(&self, milestones: &[Milestone]) -> TaskCoverage {
@@ -1689,6 +2167,314 @@ impl Client {
             "schema": schema,
             "truncated": truncated,
         }))
+    }
+
+    /// Creates one MSX activity (`task`) linked to an engagement milestone after explicit human
+    /// confirmation, then immediately reads it back by `activityid` to verify ownership and link.
+    pub async fn create_activity(
+        &self,
+        request: &CreateActivityRequest,
+    ) -> Result<CreateActivityResult, String> {
+        let milestone_id = guid_literal(&request.milestone_id)?
+            .trim_matches('\'')
+            .to_owned();
+        let subject = request.subject.trim();
+        if subject.is_empty()
+            || subject.chars().count() > 200
+            || subject.chars().any(char::is_control)
+        {
+            return Err("Activity subject must be 1–200 characters on one line".into());
+        }
+        if !(15..=480).contains(&request.duration_minutes) {
+            return Err("Activity duration must be between 15 and 480 minutes".into());
+        }
+        if !TASK_CATEGORIES
+            .iter()
+            .any(|(_, code)| *code == request.task_category)
+        {
+            return Err("Unsupported MSX activity type".into());
+        }
+        if !ACTIVITY_CATEGORIES
+            .iter()
+            .any(|(_, code)| *code == request.activity_category)
+        {
+            return Err("Unsupported MSX activity category".into());
+        }
+        let user = self.whoami().await?.value;
+        let hours = request.duration_minutes.div_ceil(60).max(1);
+        let mut item = Map::new();
+        item.insert("subject".into(), json!(subject));
+        let description = request.description.trim();
+        if !description.is_empty() {
+            let bounded = description.chars().take(2000).collect::<String>();
+            item.insert("description".into(), json!(bounded));
+        }
+        item.insert(
+            "scheduledend".into(),
+            json!(format!("{}T17:00:00Z", request.due)),
+        );
+        item.insert("actualdurationminutes".into(), json!(request.duration_minutes));
+        item.insert("msp_durationgbbhours".into(), json!(hours));
+        item.insert("msp_taskcategory".into(), json!(request.task_category));
+        item.insert("msp_activitycategory".into(), json!(request.activity_category));
+        item.insert(
+            "regardingobjectid".into(),
+            json!({
+                "relatedTable": "msp_engagementmilestone",
+                "recordId": milestone_id,
+                "name": request.milestone_name.trim(),
+            }),
+        );
+        item.insert(
+            "ownerid".into(),
+            json!({
+                "relatedTable": "systemuser",
+                "recordId": user.id,
+            }),
+        );
+        let mut args = Map::new();
+        args.insert("tablename".into(), json!("task"));
+        args.insert("item".into(), Value::Object(item));
+        let response = self.call_write("create_record", args).await?;
+        let id = extract_created_guid(&response).ok_or_else(|| {
+            "Dataverse did not return a created task GUID; verify in MSX before retrying"
+                .to_owned()
+        })?;
+        // Immediate read-back verification.
+        let verify_sql = format!(
+            "SELECT TOP 1 activityid, subject, ownerid, regardingobjectid FROM task WHERE activityid = {}",
+            sql_string(&id)
+        );
+        let verified = self
+            .read("task", verify_sql, 1)
+            .await
+            .ok()
+            .and_then(|(rows, _)| rows.into_iter().next())
+            .is_some_and(|row| {
+                guid(&row, "activityid").as_deref() == Some(id.as_str())
+                    && guid(&row, "regardingobjectid").as_deref() == Some(milestone_id.as_str())
+            });
+        Ok(CreateActivityResult {
+            url: record_url("task", &id),
+            id,
+            subject: subject.to_owned(),
+            due: request.due,
+            verified,
+        })
+    }
+
+    /// Creates one PoC/Pilot milestone under an open opportunity under the signed-in user's
+    /// identity, verifies `createdby`, and optionally transfers ownership to a verified STU
+    /// specialist while checking that both `ownerid` and `createdby` match on read-back.
+    pub async fn create_poc_milestone(
+        &self,
+        request: &CreateMilestoneRequest,
+    ) -> Result<CreateMilestoneResult, String> {
+        let opp_id = guid_literal(&request.opportunity_id)?
+            .trim_matches('\'')
+            .to_owned();
+        let name = request.name.trim();
+        if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+            return Err("Milestone name must be 1–100 characters on one line".into());
+        }
+        if !request.monthly_use.is_finite()
+            || request.monthly_use < 0.0
+            || request.monthly_use > 1_000_000.0
+        {
+            return Err("Milestone monthly value must be between 0 and 1,000,000 USD".into());
+        }
+        if let Some(workload) = request.workload
+            && !WORKLOAD_OPTIONS.iter().any(|(_, code)| *code == workload)
+        {
+            return Err("Unsupported MSX workload option".into());
+        }
+        if !REGION_OPTIONS
+            .iter()
+            .any(|(_, code)| *code == request.region)
+        {
+            return Err("Unsupported MSX Azure region option".into());
+        }
+        let transfer = match &request.transfer_to {
+            Some(target) => {
+                let target_id = guid_literal(&target.id)?.trim_matches('\'').to_owned();
+                Some(TransferTarget {
+                    id: target_id,
+                    name: target.name.trim().to_owned(),
+                })
+            }
+            None => None,
+        };
+        let user = self.whoami().await?.value;
+        let mut item = Map::new();
+        item.insert("msp_name".into(), json!(name));
+        item.insert(
+            "msp_opportunityid".into(),
+            json!({
+                "relatedTable": "opportunity",
+                "recordId": opp_id,
+                "name": request.opportunity_name.trim(),
+            }),
+        );
+        item.insert("msp_milestonedate".into(), json!(request.due.to_string()));
+        item.insert("msp_milestonecategory".into(), json!(MILESTONE_CATEGORY_POC));
+        item.insert("msp_milestonestatus".into(), json!(MILESTONE_STATUS_ON_TRACK));
+        item.insert(
+            "msp_commitmentrecommendation".into(),
+            json!(MILESTONE_COMMITMENT_UNCOMMITTED),
+        );
+        item.insert("msp_monthlyuse".into(), json!(request.monthly_use));
+        item.insert(
+            "msp_milestonepreferredazureregion".into(),
+            json!(request.region),
+        );
+        item.insert(
+            "msp_milestonesolutionarea".into(),
+            json!(MILESTONE_SOLUTION_AREA_CLOUD_AI),
+        );
+        item.insert(
+            "msp_milestoneworkload".into(),
+            json!(MILESTONE_WORKLOAD_AZURE),
+        );
+        if let Some(workload) = request.workload {
+            item.insert("msp_workload".into(), json!(workload));
+        }
+        if request.capacity_other {
+            item.insert(
+                "msp_milestoneazurecapacitytype".into(),
+                json!(MILESTONE_CAPACITY_OTHER),
+            );
+        }
+        item.insert(
+            "ownerid".into(),
+            json!({
+                "relatedTable": "systemuser",
+                "recordId": user.id,
+            }),
+        );
+        let mut args = Map::new();
+        args.insert("tablename".into(), json!("msp_engagementmilestone"));
+        args.insert("item".into(), Value::Object(item));
+        let response = self.call_write("create_record", args).await?;
+        let id = extract_created_guid(&response).ok_or_else(|| {
+            "Dataverse did not return a created milestone GUID; verify in MSX before retrying"
+                .to_owned()
+        })?;
+        let url = record_url("msp_engagementmilestone", &id);
+
+        // Step 1 read-back: verify createdby is the signed-in user before transferring ownership.
+        let verify_sql = format!(
+            "SELECT TOP 1 msp_engagementmilestoneid, createdby, ownerid FROM msp_engagementmilestone WHERE msp_engagementmilestoneid = {}",
+            sql_string(&id)
+        );
+        let created_by_verified = self
+            .read("msp_engagementmilestone", verify_sql.clone(), 1)
+            .await
+            .ok()
+            .and_then(|(rows, _)| rows.into_iter().next())
+            .is_some_and(|row| {
+                guid(&row, "createdby").is_some_and(|creator| creator.eq_ignore_ascii_case(&user.id))
+            });
+
+        let mut transferred_to = None;
+        let mut transfer_error = None;
+        if let Some(target) = transfer {
+            if target.id.eq_ignore_ascii_case(&user.id) {
+                transferred_to = None;
+            } else if !created_by_verified {
+                transfer_error = Some(
+                    "Milestone created, but creator verification failed; ownership was not transferred."
+                        .into(),
+                );
+            } else {
+                let mut update_item = Map::new();
+                update_item.insert(
+                    "ownerid".into(),
+                    json!({
+                        "relatedTable": "systemuser",
+                        "recordId": target.id,
+                        "name": target.name,
+                    }),
+                );
+                let mut update_args = Map::new();
+                update_args.insert("tablename".into(), json!("msp_engagementmilestone"));
+                update_args.insert("recordId".into(), json!(id));
+                update_args.insert("item".into(), Value::Object(update_item));
+                match self.call_write("update_record", update_args).await {
+                    Ok(_) => {
+                        let verified_transfer = self
+                            .read("msp_engagementmilestone", verify_sql, 1)
+                            .await
+                            .ok()
+                            .and_then(|(rows, _)| rows.into_iter().next())
+                            .is_some_and(|row| {
+                                guid(&row, "ownerid")
+                                    .is_some_and(|owner| owner.eq_ignore_ascii_case(&target.id))
+                                    && guid(&row, "createdby").is_some_and(|creator| {
+                                        creator.eq_ignore_ascii_case(&user.id)
+                                    })
+                            });
+                        if verified_transfer {
+                            transferred_to = Some(target.name);
+                        } else {
+                            transfer_error = Some(format!(
+                                "Milestone created and transfer to {} was sent, but final owner/creator read-back could not be confirmed; check MSX.",
+                                target.name
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        transfer_error = Some(format!(
+                            "Milestone created, but ownership transfer to {} failed: {error}",
+                            target.name
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(CreateMilestoneResult {
+            id,
+            url,
+            name: name.to_owned(),
+            created_by_verified,
+            transferred_to,
+            transfer_error,
+        })
+    }
+}
+
+/// Extracts a record GUID returned by Dataverse MCP `create_record`.
+pub(super) fn extract_created_guid(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim().trim_matches(|c| c == '{' || c == '}' || c == '"');
+            if super::auth::uuid(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            // Scan for an embedded 36-char UUID inside a confirmation sentence.
+            for token in text.split(|c: char| !c.is_ascii_hexdigit() && c != '-') {
+                if token.len() == 36 && super::auth::uuid(token) {
+                    return Some(token.to_ascii_lowercase());
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for key in [
+                "id",
+                "recordId",
+                "record_id",
+                "activityid",
+                "msp_engagementmilestoneid",
+                "guid",
+            ] {
+                if let Some(found) = map.get(key).and_then(extract_created_guid) {
+                    return Some(found);
+                }
+            }
+            map.values().find_map(extract_created_guid)
+        }
+        Value::Array(items) => items.iter().find_map(extract_created_guid),
+        _ => None,
     }
 }
 

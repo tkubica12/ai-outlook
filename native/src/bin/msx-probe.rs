@@ -27,12 +27,21 @@ fn excerpt(error: &str) -> String {
 async fn main() {
     let mut sign_in = false;
     let mut tenant = None;
-    for arg in std::env::args().skip(1) {
+    let mut describe = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--sign-in" => sign_in = true,
+            "--describe" => {
+                let Some(table) = args.next() else {
+                    eprintln!("--describe requires a table name");
+                    std::process::exit(1);
+                };
+                describe.push(table);
+            }
             _ if tenant.is_none() => tenant = Some(arg),
             _ => {
-                eprintln!("Usage: msx-probe [--sign-in] [tenant-id]");
+                eprintln!("Usage: msx-probe [--sign-in] [--describe <table>] [tenant-id]");
                 std::process::exit(1);
             }
         }
@@ -105,6 +114,16 @@ async fn main() {
         match client.ai_query("SELECT TOP 1 name FROM account").await {
             Ok(value) => println!("account TOP 1: {}", shape(&value)),
             Err(error) => println!("account TOP 1: {}", excerpt(&error)),
+        }
+        for table in &describe {
+            match client.ai_describe(table).await {
+                Ok(value) => println!(
+                    "=== describe {table} (truncated={}) ===\n{}",
+                    value["truncated"],
+                    value["schema"].as_str().unwrap_or_default()
+                ),
+                Err(error) => println!("describe {table}: {}", excerpt(&error)),
+            }
         }
     }
     if client.ready(Resource::PowerBi) {

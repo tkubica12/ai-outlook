@@ -930,9 +930,13 @@ const ROW_LIMIT: usize = 100;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpportunityRow {
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
     #[serde(default)]
     pub stage: Option<String>,
+    #[serde(default)]
+    pub solution_area: Option<String>,
     #[serde(default)]
     pub close: Option<NaiveDate>,
     #[serde(default)]
@@ -944,20 +948,52 @@ pub struct OpportunityRow {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MilestoneRow {
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub monthly_use: Option<f64>,
     #[serde(default)]
     pub due: Option<NaiveDate>,
     #[serde(default)]
     pub owner: Option<String>,
     #[serde(default)]
     pub workload: Option<String>,
+    #[serde(default)]
+    pub opportunity_id: Option<String>,
+    #[serde(default)]
+    pub opportunity_name: Option<String>,
     /// Whether the user owns a task on this milestone; `None` when that is unknown.
     #[serde(default)]
     pub my_task: Option<bool>,
     #[serde(default)]
     pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopParentRow {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub tpid: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamMemberRow {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub is_stu_candidate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -985,10 +1021,13 @@ pub struct SourceRow {
     pub retrieved_at: DateTime<Utc>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Dataverse {
     Loaded {
+        #[serde(default)]
+        top_parent: Option<TopParentRow>,
         opportunities: Vec<OpportunityRow>,
         opportunities_truncated: bool,
         milestones: Vec<MilestoneRow>,
@@ -997,6 +1036,8 @@ pub enum Dataverse {
         /// Why the user's milestone tasks could not be fully checked.
         tasks_note: Option<String>,
         sources: Vec<SourceRow>,
+        #[serde(default)]
+        team_members: Vec<TeamMemberRow>,
     },
     Unavailable {
         reason: String,
@@ -1144,6 +1185,12 @@ impl MsxSnapshot {
                 ];
                 sources.extend(context.tasks.sources.iter().map(source_row));
                 Dataverse::Loaded {
+                    top_parent: context.top_parent.map(|parent| TopParentRow {
+                        id: parent.id,
+                        name: bounded(&parent.name, ROW_TEXT),
+                        tpid: parent.tpid,
+                        url: safe_link(&parent.url),
+                    }),
                     opportunities_truncated: context.opportunities.source.truncated,
                     opportunities: context
                         .opportunities
@@ -1151,8 +1198,13 @@ impl MsxSnapshot {
                         .iter()
                         .take(ROW_LIMIT)
                         .map(|opportunity| OpportunityRow {
+                            id: Some(opportunity.id.clone()),
                             name: bounded(&opportunity.name, ROW_TEXT),
                             stage: opportunity.stage.as_deref().map(|stage| bounded(stage, ROW_TEXT)),
+                            solution_area: opportunity
+                                .solution_area
+                                .as_deref()
+                                .map(|area| bounded(area, ROW_TEXT)),
                             close: opportunity.estimated_close,
                             owner: owner_name(&opportunity.owner),
                             url: safe_link(&opportunity.url),
@@ -1165,11 +1217,22 @@ impl MsxSnapshot {
                         .iter()
                         .take(ROW_LIMIT)
                         .map(|milestone| MilestoneRow {
+                            id: Some(milestone.id.clone()),
                             name: bounded(&milestone.name, ROW_TEXT),
                             status: milestone.status.as_deref().map(|status| bounded(status, ROW_TEXT)),
+                            category: milestone
+                                .category
+                                .as_deref()
+                                .map(|category| bounded(category, ROW_TEXT)),
+                            monthly_use: milestone.monthly_use.or(milestone.monthly_use_base),
                             due: milestone.due,
                             owner: owner_name(&milestone.owner),
                             workload: milestone.workload.as_deref().map(|workload| bounded(workload, ROW_TEXT)),
+                            opportunity_id: milestone.opportunity_id.clone(),
+                            opportunity_name: milestone
+                                .opportunity_name
+                                .as_deref()
+                                .map(|name| bounded(name, ROW_TEXT)),
                             my_task: mine.get(&milestone.id).copied().flatten(),
                             url: safe_link(&milestone.url),
                         })
@@ -1190,6 +1253,17 @@ impl MsxSnapshot {
                         .collect(),
                     tasks_note: context.tasks.note.as_deref().map(|note| bounded(note, 500)),
                     sources: sources.into_iter().take(16).collect(),
+                    team_members: context
+                        .team_members
+                        .into_iter()
+                        .take(30)
+                        .map(|member| TeamMemberRow {
+                            id: member.id,
+                            name: bounded(&member.name, ROW_TEXT),
+                            title: member.title.as_deref().map(|title| bounded(title, ROW_TEXT)),
+                            is_stu_candidate: member.is_stu_candidate,
+                        })
+                        .collect(),
                 }
             }
             Err(reason) => Dataverse::Unavailable {
@@ -1488,7 +1562,12 @@ pub async fn fetch_msx(
     let context = async {
         if client.ready(Resource::Dataverse) {
             client
-                .account_context(&account.id, today, today + Duration::days(MILESTONE_DAYS))
+                .account_context_for(
+                    &account.id,
+                    account.tpid.as_deref(),
+                    today,
+                    today + Duration::days(MILESTONE_DAYS),
+                )
                 .await
         } else {
             Err(client.status().dataverse.message)
@@ -1508,6 +1587,479 @@ pub async fn fetch_msx(
     };
     let (context, acr) = tokio::join!(context, acr);
     MsxSnapshot::from_live(&account.id, context, acr, Utc::now())
+}
+
+// ---------- MSX relevant milestones & write drafts ----------
+
+/// How many top relevant milestones are surfaced directly on meeting and customer cards.
+pub const TOP_MILESTONES: usize = 5;
+
+const ANALYTICS_MARKERS: &[&str] = &[
+    "fabric",
+    "databricks",
+    "power bi",
+    "pbi compete",
+    "synapse",
+    "lakehouse",
+    "data warehouse",
+    "business data cloud",
+    "sap bdc",
+];
+const NON_AZURE_APPS_PREFIXES: &[&str] = &["abs:", "mw:", "power platform:"];
+const NON_AZURE_APPS_MARKERS: &[&str] = &[
+    "d365",
+    "dynamics 365",
+    "m365",
+    "microsoft 365",
+    "viva ",
+    "exo",
+    "spo/od",
+    "win 11",
+    "w365",
+    "teams premium",
+    "teams events",
+    "sharepoint",
+    "business apps",
+    "modern work",
+];
+const CORE_WORKLOAD_PREFIXES: &[&str] = &["ai:", "apps:", "dev:"];
+const CORE_WORKLOAD_MARKERS: &[&str] = &[
+    "foundry",
+    "openai",
+    "anthropic",
+    "github",
+    "copilot",
+    "aks",
+    "kubernetes",
+    "container apps",
+    "app service",
+    "apim",
+    "api management",
+    "functions",
+    "logic apps",
+    "agent",
+    "speech",
+];
+const SUPPORTING_DB_MARKERS: &[&str] = &[
+    "cosmos",
+    "postgresql",
+    "postgres",
+    "azure sql",
+    "sql ",
+    "mysql",
+    "defender for",
+];
+const EXCLUDED_CATEGORY_MARKERS: &[&str] = &[
+    "credit offer",
+    "partner reported acr",
+    "optimisation",
+    "optimization",
+    "isv/marketplace",
+    "isv/ marketplace",
+];
+const CLOSED_STATUS_MARKERS: &[&str] = &[
+    "complete",
+    "cancel",
+    "closed",
+    "duplicate",
+    "hygiene",
+    "lost",
+    "not pursued",
+];
+
+fn excluded_milestone_row(row: &MilestoneRow, today: NaiveDate) -> bool {
+    if row.due.is_some_and(|due| due < today) {
+        return true;
+    }
+    if row.monthly_use.is_some_and(|value| value < 0.0) {
+        return true;
+    }
+    if row.status.as_deref().is_some_and(|status| {
+        let lower = status.to_ascii_lowercase();
+        CLOSED_STATUS_MARKERS.iter().any(|m| lower.contains(m))
+    }) {
+        return true;
+    }
+    if row.category.as_deref().is_some_and(|category| {
+        let lower = category.to_ascii_lowercase();
+        EXCLUDED_CATEGORY_MARKERS.iter().any(|m| lower.contains(m))
+    }) {
+        return true;
+    }
+    let workload = row.workload.as_deref().unwrap_or("").to_ascii_lowercase();
+    if !workload.is_empty() {
+        if ANALYTICS_MARKERS.iter().any(|m| workload.contains(m)) {
+            return true;
+        }
+        if NON_AZURE_APPS_PREFIXES
+            .iter()
+            .any(|p| workload.starts_with(p))
+            || (NON_AZURE_APPS_MARKERS.iter().any(|m| workload.contains(m))
+                && !CORE_WORKLOAD_PREFIXES
+                    .iter()
+                    .any(|p| workload.starts_with(p)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Product relevance tier for ranking milestones: 0 = core AI/Apps/GitHub, 1 = supporting DB,
+/// 2 = other non-excluded Azure/unlabelled workload.
+fn workload_tier(row: &MilestoneRow) -> u8 {
+    let workload = row.workload.as_deref().unwrap_or("").to_ascii_lowercase();
+    let combined = format!(
+        "{workload} {} {}",
+        row.name.to_ascii_lowercase(),
+        row.opportunity_name
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    );
+    if CORE_WORKLOAD_PREFIXES
+        .iter()
+        .any(|prefix| workload.starts_with(prefix))
+        || CORE_WORKLOAD_MARKERS
+            .iter()
+            .any(|marker| combined.contains(marker))
+    {
+        return 0;
+    }
+    if SUPPORTING_DB_MARKERS
+        .iter()
+        .any(|marker| combined.contains(marker))
+    {
+        return 1;
+    }
+    2
+}
+
+fn topic_overlap(topic: Option<&str>, row: &MilestoneRow) -> usize {
+    let Some(topic) = topic else {
+        return 0;
+    };
+    let query_tokens = crate::msx::dataverse::name_tokens(topic)
+        .into_iter()
+        .filter(|token| token.chars().count() >= 3)
+        .collect::<BTreeSet<_>>();
+    if query_tokens.is_empty() {
+        return 0;
+    }
+    let haystack = format!(
+        "{} {} {}",
+        row.name,
+        row.workload.as_deref().unwrap_or(""),
+        row.opportunity_name.as_deref().unwrap_or("")
+    );
+    let target_tokens = crate::msx::dataverse::name_tokens(&haystack)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    query_tokens.intersection(&target_tokens).count()
+}
+
+/// Top relevant active future milestones for the user's product portfolio (AI, Foundry, Apps,
+/// GitHub, supporting DBs), excluding negative values, analytics and non-engagement categories.
+pub fn top_relevant_milestones<'a>(
+    milestones: &'a [MilestoneRow],
+    topic_hint: Option<&str>,
+    today: NaiveDate,
+    limit: usize,
+) -> Vec<&'a MilestoneRow> {
+    let mut eligible = milestones
+        .iter()
+        .filter(|row| !excluded_milestone_row(row, today))
+        .collect::<Vec<_>>();
+    eligible.sort_by(|left, right| {
+        let on_track = |row: &MilestoneRow| {
+            row.status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("on track"))
+        };
+        workload_tier(left)
+            .cmp(&workload_tier(right))
+            .then_with(|| topic_overlap(topic_hint, right).cmp(&topic_overlap(topic_hint, left)))
+            .then_with(|| on_track(right).cmp(&on_track(left)))
+            .then_with(|| match (left.due, right.due) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+    eligible.truncate(limit);
+    eligible
+}
+
+/// Whether an open opportunity appears to be a D365/M365/Business Apps opportunity rather than
+/// an Azure Cloud & AI opportunity (used to warn before creating an Azure PoC milestone).
+pub fn is_non_azure_opportunity(opp: &OpportunityRow) -> bool {
+    let area = opp
+        .solution_area
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = opp.name.to_ascii_lowercase();
+    area.contains("business apps")
+        || area.contains("modern work")
+        || NON_AZURE_APPS_MARKERS.iter().any(|m| name.contains(m))
+}
+
+/// Pre-filled editable draft for creating an MSX activity (`task`) from a calendar meeting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityDraft {
+    pub customer_id: String,
+    pub milestone_id: String,
+    pub milestone_name: String,
+    pub milestone_due: Option<NaiveDate>,
+    pub subject: String,
+    pub description: String,
+    pub due: String,
+    pub clamped_to_milestone: bool,
+    pub duration_minutes: u32,
+    pub task_category: i64,
+    pub activity_category: i64,
+}
+
+fn clean_meeting_title(title: &str) -> String {
+    let mut text = title.trim();
+    loop {
+        let stripped = text
+            .strip_prefix("FW:")
+            .or_else(|| text.strip_prefix("Fw:"))
+            .or_else(|| text.strip_prefix("RE:"))
+            .or_else(|| text.strip_prefix("Re:"))
+            .or_else(|| text.strip_prefix("[External]"))
+            .or_else(|| text.strip_prefix("[EXT]"));
+        match stripped {
+            Some(rest) => text = rest.trim(),
+            None => break,
+        }
+    }
+    bounded(text, 160)
+}
+
+/// Derives a ready-to-confirm MSX activity draft from a calendar meeting (and optional saved
+/// Insights) for one chosen milestone.
+pub fn draft_msx_activity(
+    customer_id: &str,
+    milestone: &MilestoneRow,
+    event: Option<&Event>,
+    insights_summary: Option<&str>,
+    today: NaiveDate,
+) -> Option<ActivityDraft> {
+    let milestone_id = milestone.id.clone()?;
+    let (raw_title, raw_date, meeting_minutes, onsite) = match event {
+        Some(event) => {
+            let mins = if event.all_day_like() {
+                240
+            } else {
+                (event.end - event.start).num_minutes().max(30) as u32
+            };
+            let loc = event.location.to_ascii_lowercase();
+            let has_physical = !loc.trim().is_empty()
+                && !loc.contains("teams")
+                && !loc.contains("online")
+                && !loc.contains("zoom")
+                && !loc.contains("webex");
+            (
+                clean_meeting_title(&event.title),
+                event.start.date_naive(),
+                mins,
+                has_physical,
+            )
+        }
+        None => (
+            bounded(&milestone.name, 160),
+            today,
+            180,
+            false,
+        ),
+    };
+    let lower = format!(
+        "{} {}",
+        raw_title.to_ascii_lowercase(),
+        insights_summary.unwrap_or("").to_ascii_lowercase()
+    );
+    let task_category = if lower.contains("poc")
+        || lower.contains("pilot")
+        || lower.contains("prototype")
+        || lower.contains("mvp")
+    {
+        861980005 // PoC/Pilot
+    } else if lower.contains("workshop")
+        || lower.contains("hackathon")
+        || lower.contains("microhack")
+        || lower.contains("hands-on")
+    {
+        861980001 // Workshop
+    } else if lower.contains("demo")
+        || lower.contains("showcase")
+        || lower.contains("ukazka")
+        || lower.contains("ukázka")
+        || lower.contains("prezentace")
+    {
+        861980002 // Demo
+    } else if lower.contains("arch")
+        || lower.contains("design")
+        || lower.contains("ads")
+        || lower.contains("review")
+        || lower.contains("návrh")
+    {
+        861980004 // Architecture Design Session
+    } else if meeting_minutes >= 120 {
+        861980001 // Workshop
+    } else {
+        861980004 // Architecture Design Session
+    };
+    let activity_category = if task_category == 861980001 {
+        861980002 // Engagement - Workshops / Hackathon
+    } else if onsite {
+        861980000 // Engagement - Onsite
+    } else {
+        861980001 // Engagement - Remote
+    };
+    // Task hygiene rule: new tasks stay in 120–360 minutes (rounded to 30-min steps).
+    let rounded = meeting_minutes.div_ceil(30) * 30;
+    let duration_minutes = rounded.clamp(120, 360);
+    // Task hygiene rule: task due date must be <= milestone due date.
+    let (due, clamped_to_milestone) = match milestone.due {
+        Some(limit) if raw_date > limit => (limit, true),
+        _ => (raw_date, false),
+    };
+    let subject = if raw_title.is_empty() {
+        bounded(&milestone.name, 160)
+    } else {
+        raw_title
+    };
+    let description = match (event, insights_summary.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(event), Some(summary)) => {
+            bounded(&format!("{} ({}): {}", event.title.trim(), raw_date, summary), 900)
+        }
+        (Some(event), None) => bounded(&format!("Calendar meeting: {} ({})", event.title.trim(), raw_date), 400),
+        (None, Some(summary)) => bounded(summary, 900),
+        (None, None) => String::new(),
+    };
+    Some(ActivityDraft {
+        customer_id: customer_id.to_owned(),
+        milestone_id,
+        milestone_name: milestone.name.clone(),
+        milestone_due: milestone.due,
+        subject,
+        description,
+        due: due.to_string(),
+        clamped_to_milestone,
+        duration_minutes,
+        task_category,
+        activity_category,
+    })
+}
+
+/// Pre-filled editable draft for creating a PoC/Pilot milestone under an opportunity and
+/// optionally transferring ownership to a verified STU specialist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MilestoneDraft {
+    pub customer_id: String,
+    pub opportunity_id: String,
+    pub name: String,
+    pub due: String,
+    pub monthly_use: String,
+    pub workload: Option<i64>,
+    pub region: i64,
+    pub capacity_other: bool,
+    pub transfer_to_id: Option<String>,
+}
+
+/// Infers the closest curated Azure/AI/Apps/GitHub workload choice from meeting or milestone text.
+pub fn infer_workload(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("github") || lower.contains("ghcp") {
+        Some(606820012) // Dev: GitHub Copilot (Business, Enterprise)
+    } else if lower.contains("container app") || lower.contains("aca") {
+        Some(606820007) // Apps: Azure Container Apps (New AI Apps)
+    } else if lower.contains("aks") || lower.contains("kubernetes") {
+        Some(606820008) // Apps: Azure Kubernetes Service (AKS) (New AI Apps)
+    } else if lower.contains("apim") || lower.contains("api management") || lower.contains("ai gateway") {
+        Some(861980176) // Apps: APIM (AI Gateway)
+    } else if lower.contains("app service") {
+        Some(606820006) // Apps: App Service (New AI Apps)
+    } else if lower.contains("function") {
+        Some(861980217) // Apps: Functions (New AI Apps)
+    } else if lower.contains("anthropic") || lower.contains("claude") {
+        Some(100000001) // AI: Anthropic Models
+    } else if lower.contains("speech") || lower.contains("voice") || lower.contains("translat") {
+        Some(606820005) // AI: Speech
+    } else if lower.contains("cosmos") {
+        Some(861980230) // Data: Cosmos DB
+    } else if lower.contains("sql") || lower.contains("postgres") {
+        Some(606820053) // Data: SQL
+    } else {
+        Some(861980165) // AI: OpenAI Models (Standard) default
+    }
+}
+
+/// Derives a PoC/Pilot milestone draft with defaults from the user's MSX milestone hygiene policy:
+/// USD 500/month, ~2 months ahead, Sweden Central, Azure capacity Other, Uncommitted / On Track,
+/// pre-selecting the best open Azure opportunity and verified STU specialist candidate.
+pub fn draft_poc_milestone(
+    customer_id: &str,
+    opportunities: &[OpportunityRow],
+    team: &[TeamMemberRow],
+    preferred_opportunity_id: Option<&str>,
+    event: Option<&Event>,
+    today: NaiveDate,
+) -> Option<MilestoneDraft> {
+    let available = opportunities
+        .iter()
+        .filter(|opp| opp.id.is_some())
+        .collect::<Vec<_>>();
+    let topic = event.map(|e| clean_meeting_title(&e.title));
+    let selected_opp = preferred_opportunity_id
+        .and_then(|wanted| available.iter().find(|opp| opp.id.as_deref() == Some(wanted)))
+        .or_else(|| {
+            available.iter().min_by(|left, right| {
+                is_non_azure_opportunity(left)
+                    .cmp(&is_non_azure_opportunity(right))
+                    .then_with(|| {
+                        let score = |opp: &OpportunityRow| {
+                            topic
+                                .as_deref()
+                                .map(|t| crate::msx::dataverse::similarity(t, &opp.name))
+                                .unwrap_or(0.0)
+                        };
+                        score(right).total_cmp(&score(left))
+                    })
+            })
+        })?;
+    let opportunity_id = selected_opp.id.clone()?;
+    let name = match topic.as_deref().filter(|t| !t.is_empty()) {
+        Some(title) if title.to_ascii_lowercase().contains("poc") || title.to_ascii_lowercase().contains("pilot") => {
+            bounded(title, 96)
+        }
+        Some(title) => bounded(&format!("PoC: {title}"), 96),
+        None => bounded(&format!("PoC: {}", selected_opp.name), 96),
+    };
+    let workload_source = format!(
+        "{} {}",
+        topic.as_deref().unwrap_or(""),
+        selected_opp.name
+    );
+    let transfer_to_id = team
+        .iter()
+        .find(|member| member.is_stu_candidate)
+        .map(|member| member.id.clone());
+    Some(MilestoneDraft {
+        customer_id: customer_id.to_owned(),
+        opportunity_id,
+        name,
+        due: (today + Duration::days(60)).to_string(),
+        monthly_use: "500".into(),
+        workload: infer_workload(&workload_source),
+        region: crate::msx::dataverse::REGION_SWEDEN_CENTRAL,
+        capacity_other: true,
+        transfer_to_id,
+    })
 }
 
 // ---------- meeting preparation ----------

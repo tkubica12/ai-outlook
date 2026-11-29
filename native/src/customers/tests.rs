@@ -413,11 +413,13 @@ fn context(truncated: bool, has_task: Option<bool>, note: Option<&str>) -> Accou
     let milestone_id = "aaaaaaaa-0000-4000-8000-000000000001".to_owned();
     AccountContext {
         account_id: msx_account().id,
+        top_parent: None,
         opportunities: crate::msx::Sourced {
             value: vec![Opportunity {
                 id: "bbbbbbbb-0000-4000-8000-000000000001".into(),
                 name: "Pilot".into(),
                 stage: Some("2 - Qualify".into()),
+                solution_area: Some("Cloud and AI Platforms".into()),
                 estimated_close: NaiveDate::from_ymd_opt(2026, 12, 1),
                 estimated_value: Some(1000.0),
                 owner: Some(Owner { id: None, name: Some("Taylor".into()) }),
@@ -431,9 +433,15 @@ fn context(truncated: bool, has_task: Option<bool>, note: Option<&str>) -> Accou
                 name: "Go-live".into(),
                 due: NaiveDate::from_ymd_opt(2026, 11, 20),
                 status: Some("On track".into()),
-                status_code: Some(1),
+                status_code: Some(861980000),
+                category: Some("POC/Pilot".into()),
+                category_code: Some(861980000),
+                monthly_use: Some(500.0),
+                monthly_use_base: Some(500.0),
+                commitment: Some("Uncommitted".into()),
                 workload: None,
                 opportunity_id: None,
+                opportunity_name: None,
                 owner: None,
                 url: "javascript:alert(1)".into(),
             }],
@@ -457,6 +465,7 @@ fn context(truncated: bool, has_task: Option<bool>, note: Option<&str>) -> Accou
             sources: Vec::new(),
             note: note.map(Into::into),
         },
+        team_members: Vec::new(),
     }
 }
 
@@ -800,6 +809,116 @@ fn preferences_default_to_customer_context_and_old_settings_keep_it() {
     assert!(legacy.customer_context && !legacy.msx_enabled);
     let disabled: crate::storage::Preferences = serde_json::from_str(r#"{"customer_context":false}"#).unwrap();
     assert!(!disabled.customer_context);
+}
+
+#[test]
+fn top_relevant_milestones_filters_negative_analytics_and_excluded_categories_and_ranks_products() {
+    let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    let row = |id: &str, name: &str, workload: Option<&str>, status: &str, category: &str, usd: f64, days: i64| MilestoneRow {
+        id: Some(id.into()),
+        name: name.into(),
+        status: Some(status.into()),
+        category: Some(category.into()),
+        monthly_use: Some(usd),
+        due: Some(today + Duration::days(days)),
+        owner: None,
+        workload: workload.map(Into::into),
+        opportunity_id: None,
+        opportunity_name: None,
+        my_task: Some(false),
+        url: None,
+    };
+    let milestones = vec![
+        row("neg", "Negative drop", Some("AI: OpenAI Models (Standard)"), "On Track", "POC/Pilot", -500.0, 10),
+        row("cred", "Azure Credit", Some("AI: OpenAI Models (Standard)"), "On Track", "Credit Offer", 5000.0, 10),
+        row("opt", "Cost Opt", Some("Apps: Azure Container Apps (New AI Apps)"), "On Track", "Optimization", 1000.0, 10),
+        row("isv", "Marketplace", Some("Apps: App Service (New AI Apps)"), "On Track", "ISV/ Marketplace", 1000.0, 10),
+        row("fab", "Fabric Lakehouse", Some("Data: Data Platform- Fabric - Lakehouse, Warehouse"), "On Track", "Production", 5000.0, 5),
+        row("d365", "D365 rollout", Some("ABS: D365 Business Central"), "On Track", "Production", 5000.0, 5),
+        row("past", "Expired AI", Some("AI: OpenAI Models (Standard)"), "On Track", "POC/Pilot", 500.0, -3),
+        row("db", "Cosmos DB pilot", Some("Data: Data Platform - Databases - Cosmos DB"), "On Track", "POC/Pilot", 800.0, 12),
+        row("aks", "AKS cluster", Some("Apps: Azure Kubernetes Service (AKS) (New AI Apps)"), "At Risk", "Production", 1200.0, 20),
+        row("gh", "GitHub Copilot rollout", Some("Dev: GitHub Copilot (Business, Enterprise)"), "On Track", "POC/Pilot", 500.0, 30),
+        row("ai", "Foundry Agents PoC", Some("AI: OpenAI Models (Standard)"), "On Track", "POC/Pilot", 500.0, 25),
+        row("aca", "Container Apps migration", Some("Apps: Azure Container Apps (New AI Apps)"), "On Track", "Production", 1000.0, 15),
+        row("apim", "APIM AI Gateway", Some("Apps: APIM (AI Gateway)"), "On Track", "POC/Pilot", 600.0, 40),
+    ];
+    let top = top_relevant_milestones(&milestones, Some("Foundry Agents Workshop"), today, TOP_MILESTONES);
+    let ids = top.iter().filter_map(|m| m.id.as_deref()).collect::<Vec<_>>();
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids[0], "ai", "Topic-matching AI milestone ranks first");
+    assert!(!ids.contains(&"neg") && !ids.contains(&"cred") && !ids.contains(&"opt") && !ids.contains(&"isv"));
+    assert!(!ids.contains(&"fab") && !ids.contains(&"d365") && !ids.contains(&"past"));
+    assert!(!ids.contains(&"db"), "Core AI/Apps/GitHub milestones fill top 5 before supporting DB");
+}
+
+#[test]
+fn draft_msx_activity_infers_type_duration_and_clamps_due_date_to_milestone() {
+    let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    let milestone = MilestoneRow {
+        id: Some("aaaaaaaa-0000-4000-8000-000000000001".into()),
+        name: "Foundry PoC".into(),
+        status: Some("On Track".into()),
+        category: Some("POC/Pilot".into()),
+        monthly_use: Some(500.0),
+        due: Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
+        owner: None,
+        workload: Some("AI: OpenAI Models (Standard)".into()),
+        opportunity_id: None,
+        opportunity_name: None,
+        my_task: Some(false),
+        url: None,
+    };
+    let mut workshop = meeting("1", "RE: Contoso Foundry Workshop", at(35, 9), 60, &["Dana <dana@northstar.com>"]);
+    workshop.start = chrono::DateTime::parse_from_rfc3339("2026-12-05T09:00:00+01:00").unwrap();
+    workshop.end = chrono::DateTime::parse_from_rfc3339("2026-12-05T10:00:00+01:00").unwrap();
+    let draft = draft_msx_activity("0123456789abcdef", &milestone, Some(&workshop), Some("Reviewed agent architecture."), today).unwrap();
+    assert_eq!(draft.subject, "Contoso Foundry Workshop");
+    assert_eq!(draft.task_category, 861980001, "Workshop inferred");
+    assert_eq!(draft.activity_category, 861980002, "Workshops/Hackathon category");
+    assert_eq!(draft.duration_minutes, 120, "Minimum 120 min task duration");
+    assert_eq!(draft.due, "2026-12-01", "Clamped to milestone due date");
+    assert!(draft.clamped_to_milestone);
+    assert!(draft.description.contains("Reviewed agent architecture."));
+}
+
+#[test]
+fn draft_poc_milestone_prefers_azure_opportunity_and_verified_stu_candidate() {
+    let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    let opps = vec![
+        OpportunityRow {
+            id: Some("bbbbbbbb-0000-4000-8000-000000000001".into()),
+            name: "D365 Finance rollout".into(),
+            stage: Some("Qualify".into()),
+            solution_area: Some("Business Apps".into()),
+            close: None,
+            owner: None,
+            url: None,
+        },
+        OpportunityRow {
+            id: Some("bbbbbbbb-0000-4000-8000-000000000002".into()),
+            name: "Azure AI Foundry Platform".into(),
+            stage: Some("Qualify".into()),
+            solution_area: Some("Cloud and AI Platforms".into()),
+            close: None,
+            owner: None,
+            url: None,
+        },
+    ];
+    let team = vec![
+        TeamMemberRow { id: "11111111-0000-4000-8000-000000000001".into(), name: "Account Exec".into(), title: Some("Account Executive".into()), is_stu_candidate: false },
+        TeamMemberRow { id: "22222222-0000-4000-8000-000000000002".into(), name: "Stu Specialist".into(), title: Some("Cloud AI Specialist".into()), is_stu_candidate: true },
+    ];
+    let ev = meeting("1", "GitHub Copilot Enterprise Deep Dive", at(5, 10), 60, &["Dana <dana@northstar.com>"]);
+    let draft = draft_poc_milestone("0123456789abcdef", &opps, &team, None, Some(&ev), today).unwrap();
+    assert_eq!(draft.opportunity_id, "bbbbbbbb-0000-4000-8000-000000000002");
+    assert_eq!(draft.monthly_use, "500");
+    assert_eq!(draft.due, (today + Duration::days(60)).to_string());
+    assert_eq!(draft.region, crate::msx::dataverse::REGION_SWEDEN_CENTRAL);
+    assert_eq!(draft.workload, Some(606820012), "GitHub Copilot inferred");
+    assert_eq!(draft.transfer_to_id.as_deref(), Some("22222222-0000-4000-8000-000000000002"));
+    assert!(is_non_azure_opportunity(&opps[0]));
+    assert!(!is_non_azure_opportunity(&opps[1]));
 }
 
 #[test]

@@ -156,6 +156,8 @@ chat does nothing.
 | AI-proposed new events, including Teams and invitations | **Approve and create event** or **Create and send invitations** in Messages, after reviewing the exact event and recipients |
 | BLOCKER holds; deleting them | **Create N BLOCKERs**; **Delete N BLOCKERs** / **Release all BLOCKERs** |
 | A Teams chat and one message proposing times | **Create chat and send** |
+| An MSX activity (`task`) linked to a milestone | **Create activity in MSX**, after reviewing subject, date, type and duration |
+| A PoC/Pilot MSX milestone (`msp_engagementmilestone`) and optional ownership transfer to a verified STU specialist | **Create milestone & transfer** / **Create milestone in MSX**, after reviewing opportunity, workload, date, value and owner |
 
 Acceptance category suggestions are deterministic and local; selecting or
 preselecting a chip is not approval. One confirmation binds the exact category
@@ -198,8 +200,11 @@ encryption. Tenant policy can block writes (WorkIQ blocks them by default);
 Tomlook neither grants access nor bypasses policy.
 
 Tomlook never sends e-mail, creates Outlook drafts, or writes to To Do,
-Planner, Dataverse/MSX, GitHub, SharePoint/OneDrive or local files you added.
-Tasks, feedback, customers, prompts and approved Insights/notes edits are
+Planner, GitHub, SharePoint/OneDrive or local files you added. AI tools remain
+strictly read-only for MSX/Dataverse; MSX writes (`task` creation and
+`msp_engagementmilestone` creation/owner transfer) run only after explicit UI
+confirmation and are verified by immediate read-back.
+Local tasks, feedback, customers, prompts and approved Insights/notes edits are
 local only.
 
 ## Updates

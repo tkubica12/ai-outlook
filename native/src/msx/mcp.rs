@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 /// Read tools Tomlook may call. Everything else, including every create/update/delete tool the
-/// servers advertise, is never invoked.
+/// servers advertise, is never invoked on read paths or by AI.
 pub const DATAVERSE_READ: &[&str] = &[
     "read_query",
     "describe",
@@ -21,6 +21,8 @@ pub const DATAVERSE_READ: &[&str] = &[
     "search",
     "search_data",
 ];
+/// Write tools allowed ONLY after explicit human UI confirmation (never by AI or background jobs).
+pub const DATAVERSE_WRITE: &[&str] = &["create_record", "update_record"];
 pub const POWERBI_READ: &[&str] = &[
     "ExecuteQuery",
     "GetSemanticModelSchema",
@@ -104,7 +106,7 @@ fn write_like(name: &str) -> bool {
     WRITE_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
-/// Whether Tomlook may ever call this discovered tool.
+/// Whether Tomlook may ever call this discovered tool on read paths.
 pub fn allowed(resource: Resource, tool: &ToolInfo) -> bool {
     let list = match resource {
         Resource::Dataverse => DATAVERSE_READ,
@@ -112,6 +114,16 @@ pub fn allowed(resource: Resource, tool: &ToolInfo) -> bool {
     };
     list.contains(&tool.name.as_str())
         && !write_like(&tool.name)
+        && tool.destructive_hint != Some(true)
+        && tool.schema.get("type").and_then(Value::as_str) == Some("object")
+}
+
+/// Whether Tomlook may call this discovered tool after explicit human confirmation in the UI.
+/// Strictly limited to Dataverse `create_record` and `update_record` — never deletes, schema
+/// mutations, custom API invocations or Power BI writes.
+pub fn allowed_write(resource: Resource, tool: &ToolInfo) -> bool {
+    resource == Resource::Dataverse
+        && DATAVERSE_WRITE.contains(&tool.name.as_str())
         && tool.destructive_hint != Some(true)
         && tool.schema.get("type").and_then(Value::as_str) == Some("object")
 }

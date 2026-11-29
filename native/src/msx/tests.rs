@@ -171,7 +171,9 @@ fn describe(path: &str) -> Value {
 }
 
 fn dataverse(query: &str) -> Value {
-    if query.contains("FROM systemuser") {
+    if query.contains("FROM systemuser JOIN teammembership") {
+        json!({"value":[]})
+    } else if query.contains("FROM systemuser") {
         assert!(
             query.contains("azureactivedirectoryobjectid = '11111111-2222-3333-4444-555555555555'"),
             "{query}"
@@ -781,7 +783,9 @@ fn by_identity() -> Box<Handler> {
             .unwrap_or_default();
         if name == "describe" {
             Ok(describe(arguments["path"].as_str().unwrap()))
-        } else if resource != Resource::Dataverse {
+        } else if resource != Resource::Dataverse
+            || query.contains("FROM systemuser JOIN teammembership")
+        {
             Ok(json!({"value":[]}))
         } else if query.contains("FROM systemuser") {
             let user = [
@@ -1050,4 +1054,95 @@ async fn copilot_tools_appear_only_when_connected_and_spend_the_shared_read_budg
         sent,
         "Exhausted budgets and invalid queries send nothing"
     );
+}
+
+#[tokio::test]
+async fn explicit_msx_writes_verify_created_activity_and_two_step_poc_milestone_transfer() {
+    let stu_id = "99999999-0000-4000-8000-000000000009";
+    let created_task_id = "cccccccc-0000-4000-8000-000000000099";
+    let created_ms_id = "dddddddd-0000-4000-8000-000000000099";
+    let opp_id = "bbbbbbbb-0000-4000-8000-000000000001";
+    let transferred = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let transferred_flag = transferred.clone();
+    let handler: Box<Handler> = Box::new(move |resource, tool, args| {
+        assert_eq!(resource, Resource::Dataverse);
+        match tool {
+            "read_query" => {
+                let sql = args.get("querytext").and_then(Value::as_str).unwrap_or("");
+                if sql.contains("FROM systemuser") {
+                    Ok(json!({"rows": [{"systemuserid": USER, "fullname": "Tomas", "internalemailaddress": "tomas@contoso.com"}]}))
+                } else if sql.contains("FROM task") {
+                    Ok(json!({"rows": [{"activityid": created_task_id, "subject": "Foundry ADS", "ownerid": USER, "regardingobjectid": MILESTONE_A}]}))
+                } else if sql.contains("FROM msp_engagementmilestone") {
+                    let owner = if transferred_flag.load(std::sync::atomic::Ordering::Acquire) { stu_id } else { USER };
+                    Ok(json!({"rows": [{"msp_engagementmilestoneid": created_ms_id, "createdby": USER, "ownerid": owner}]}))
+                } else {
+                    Ok(json!({"rows": []}))
+                }
+            }
+            "create_record" => {
+                let table = args.get("tablename").and_then(Value::as_str).unwrap_or("");
+                match table {
+                    "task" => Ok(json!({"id": created_task_id})),
+                    "msp_engagementmilestone" => Ok(json!({"id": created_ms_id})),
+                    _ => Err(CallError::Rejected("unexpected table".into())),
+                }
+            }
+            "update_record" => {
+                assert_eq!(args.get("tablename").and_then(Value::as_str), Some("msp_engagementmilestone"));
+                assert_eq!(args.get("recordId").and_then(Value::as_str), Some(created_ms_id));
+                transferred_flag.store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({"updated": true}))
+            }
+            _ => Err(CallError::Rejected(format!("unexpected tool {tool}"))),
+        }
+    });
+    let (client, _fake, _runner, _published) = fixture(handler, vec![]);
+    let (_cancel, cancelled, _stop, shutdown) = signals();
+    client.check(false, cancelled, shutdown).await.unwrap();
+
+    // Verify AI/read allowlist still rejects write tools, while write allowlist excludes delete_record.
+    let (_, read_allowed) = client.tool_names(Resource::Dataverse).await.unwrap();
+    assert!(!read_allowed.contains(&"create_record".to_owned()));
+    assert!(!read_allowed.contains(&"update_record".to_owned()));
+    assert!(!mcp::allowed_write(Resource::Dataverse, &ToolInfo::read("delete_record", json!({"type":"object"}))));
+    assert!(!mcp::allowed_write(Resource::PowerBi, &ToolInfo::read("create_record", json!({"type":"object"}))));
+
+    let activity = client
+        .create_activity(&dataverse::CreateActivityRequest {
+            milestone_id: MILESTONE_A.into(),
+            milestone_name: "Foundry PoC".into(),
+            subject: "Foundry ADS".into(),
+            description: "Reviewed architecture".into(),
+            due: chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+            duration_minutes: 180,
+            task_category: 861980004,
+            activity_category: 861980001,
+        })
+        .await
+        .unwrap();
+    assert_eq!(activity.id, created_task_id);
+    assert!(activity.verified);
+
+    let ms = client
+        .create_poc_milestone(&dataverse::CreateMilestoneRequest {
+            opportunity_id: opp_id.into(),
+            opportunity_name: "Azure AI Platform".into(),
+            name: "PoC: Foundry Agents".into(),
+            due: chrono::NaiveDate::from_ymd_opt(2027, 1, 28).unwrap(),
+            monthly_use: 500.0,
+            workload: Some(861980165),
+            region: dataverse::REGION_SWEDEN_CENTRAL,
+            capacity_other: true,
+            transfer_to: Some(dataverse::TransferTarget {
+                id: stu_id.into(),
+                name: "Stu Specialist".into(),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ms.id, created_ms_id);
+    assert!(ms.created_by_verified);
+    assert_eq!(ms.transferred_to.as_deref(), Some("Stu Specialist"));
+    assert!(ms.transfer_error.is_none());
 }

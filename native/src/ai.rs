@@ -187,6 +187,19 @@ pub enum Command {
         customer: String,
         account: crate::customers::MsxAccount,
     },
+    /// Explicitly user-confirmed creation of one MSX activity (`task`) linked to a milestone.
+    CreateMsxActivity {
+        id: u64,
+        customer: String,
+        request: Box<crate::msx::dataverse::CreateActivityRequest>,
+    },
+    /// Explicitly user-confirmed creation of one PoC/Pilot MSX milestone (with optional verified
+    /// transfer to an STU specialist).
+    CreateMsxMilestone {
+        id: u64,
+        customer: String,
+        request: Box<crate::msx::dataverse::CreateMilestoneRequest>,
+    },
     /// Read-only MSX account candidates for a domain the user is confirming as a customer.
     CustomerAccounts {
         id: u64,
@@ -278,6 +291,7 @@ fn flush_connector_revision(
     Ok(())
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Notice {
     Auto(crate::decision::Status),
     Msx(crate::msx::Status),
@@ -361,6 +375,16 @@ pub enum Notice {
         id: u64,
         customer: String,
         result: Result<crate::customers::MsxSnapshot, String>,
+    },
+    MsxActivityCreated {
+        id: u64,
+        customer: String,
+        result: Result<crate::msx::dataverse::CreateActivityResult, String>,
+    },
+    MsxMilestoneCreated {
+        id: u64,
+        customer: String,
+        result: Result<crate::msx::dataverse::CreateMilestoneResult, String>,
     },
     CustomerAccounts {
         id: u64,
@@ -511,6 +535,8 @@ impl Notices {
             Notice::FollowUp { .. } => pending.followup = Some(notice),
             Notice::WeeklySummary { .. } => pending.weekly = Some(notice),
             Notice::CustomerMsx { id, .. }
+            | Notice::MsxActivityCreated { id, .. }
+            | Notice::MsxMilestoneCreated { id, .. }
             | Notice::CustomerAccounts { id, .. }
             | Notice::CustomerResearch { id, .. } => {
                 pending.customers.insert(id, notice);
@@ -1972,6 +1998,44 @@ impl Engine {
                                             None => Err(reason),
                                         };
                                         Completion::Lookup(Box::new(Notice::CustomerMsx { id, customer, result }))
+                                    });
+                                }
+                                Some(Command::CreateMsxActivity { id, customer, request }) => {
+                                    let client = msx.clone().filter(|client| !demo && client.ready(crate::msx::Resource::Dataverse));
+                                    let reason = if demo { crate::msx::DEMO.to_owned() }
+                                        else if msx.is_none() { crate::msx::DISABLED.to_owned() }
+                                        else { "MSX is not connected. Sign in from the MSX status first; nothing was created.".to_owned() };
+                                    tasks.spawn(async move {
+                                        let result = match client {
+                                            Some(client) => tokio::time::timeout(
+                                                Duration::from_secs(90),
+                                                client.create_activity(&request),
+                                            )
+                                            .await
+                                            .map_err(|_| "MSX write timed out; check MSX before retrying".to_owned())
+                                            .and_then(|r| r),
+                                            None => Err(reason),
+                                        };
+                                        Completion::Lookup(Box::new(Notice::MsxActivityCreated { id, customer, result }))
+                                    });
+                                }
+                                Some(Command::CreateMsxMilestone { id, customer, request }) => {
+                                    let client = msx.clone().filter(|client| !demo && client.ready(crate::msx::Resource::Dataverse));
+                                    let reason = if demo { crate::msx::DEMO.to_owned() }
+                                        else if msx.is_none() { crate::msx::DISABLED.to_owned() }
+                                        else { "MSX is not connected. Sign in from the MSX status first; nothing was created.".to_owned() };
+                                    tasks.spawn(async move {
+                                        let result = match client {
+                                            Some(client) => tokio::time::timeout(
+                                                Duration::from_secs(120),
+                                                client.create_poc_milestone(&request),
+                                            )
+                                            .await
+                                            .map_err(|_| "MSX milestone write timed out; check MSX before retrying".to_owned())
+                                            .and_then(|r| r),
+                                            None => Err(reason),
+                                        };
+                                        Completion::Lookup(Box::new(Notice::MsxMilestoneCreated { id, customer, result }))
                                     });
                                 }
                                 Some(command @ (Command::CustomerAccounts { .. } | Command::CustomerTip { .. })) => {

@@ -315,6 +315,7 @@ pub type Publish = Arc<dyn Fn(Status) + Send + Sync>;
 struct Live {
     session: Arc<dyn mcp::Session>,
     tools: Arc<BTreeMap<String, mcp::ToolInfo>>,
+    write_tools: Arc<BTreeMap<String, mcp::ToolInfo>>,
     discovered: Vec<String>,
     expires: i64,
     claims: auth::Claims,
@@ -323,6 +324,7 @@ struct Live {
 pub(crate) struct Connection {
     session: Arc<dyn mcp::Session>,
     tools: Arc<BTreeMap<String, mcp::ToolInfo>>,
+    write_tools: Arc<BTreeMap<String, mcp::ToolInfo>>,
     claims: auth::Claims,
 }
 
@@ -455,6 +457,7 @@ impl Client {
             return Ok(Connection {
                 session: live.session.clone(),
                 tools: live.tools.clone(),
+                write_tools: live.write_tools.clone(),
                 claims: live.claims.clone(),
             });
         }
@@ -466,6 +469,7 @@ impl Client {
                 let connection = Connection {
                     session: live.session.clone(),
                     tools: live.tools.clone(),
+                    write_tools: live.write_tools.clone(),
                     claims: live.claims.clone(),
                 };
                 let names = live
@@ -530,11 +534,15 @@ impl Client {
             .map(|tool| tool.name.clone())
             .collect::<Vec<_>>();
         names.sort();
-        let tools = discovered
-            .into_iter()
-            .filter(|tool| mcp::allowed(resource, tool))
-            .map(|tool| (tool.name.clone(), tool))
-            .collect::<BTreeMap<_, _>>();
+        let mut tools = BTreeMap::new();
+        let mut write_tools = BTreeMap::new();
+        for tool in discovered {
+            if mcp::allowed(resource, &tool) {
+                tools.insert(tool.name.clone(), tool);
+            } else if mcp::allowed_write(resource, &tool) {
+                write_tools.insert(tool.name.clone(), tool);
+            }
+        }
         if !tools.contains_key(resource.required_tool()) {
             session.close().await;
             return Err(auth::AuthError::Unavailable {
@@ -549,6 +557,7 @@ impl Client {
         Ok(Live {
             session,
             tools: Arc::new(tools),
+            write_tools: Arc::new(write_tools),
             discovered: names,
             expires: token.expires,
             claims: token.claims,
@@ -616,6 +625,61 @@ impl Client {
             return Err(error.message().into());
         }
         Err(format!("{} read was not completed", resource.label()))
+    }
+
+    /// Calls one allowlisted Dataverse write tool (`create_record` or `update_record`) ONLY after
+    /// explicit human confirmation in the UI. Never retried automatically after send so an
+    /// uncertain outcome cannot be replayed.
+    pub(crate) async fn call_write(
+        &self,
+        tool: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<Value, String> {
+        if !mcp::DATAVERSE_WRITE.contains(&tool) {
+            return Err(format!("Dataverse write tool '{tool}' is not allowed"));
+        }
+        let connection = self
+            .connection(Resource::Dataverse)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        if !connection.write_tools.contains_key(tool) {
+            return Err(format!(
+                "Dataverse does not offer the write tool {tool} on this connection"
+            ));
+        }
+        let result = tokio::time::timeout(CALL_TIMEOUT, connection.session.call(tool, arguments)).await;
+        match result {
+            Ok(Ok(result)) => mcp::payload(&result, PAYLOAD_LIMIT).map_err(|error| {
+                match mcp::rejection_detail(&result) {
+                    Some(detail) => format!("{error}: {detail}"),
+                    None => error,
+                }
+            }),
+            Ok(Err(mcp::CallError::Unauthorized)) => {
+                self.drop_session(Resource::Dataverse).await;
+                self.tokens.forget(Resource::Dataverse).await;
+                let error = mcp_error(Resource::Dataverse, mcp::CallError::Unauthorized);
+                self.tokens.latch(Resource::Dataverse, &error);
+                self.mark(Resource::Dataverse, &error);
+                Err(error.message().into())
+            }
+            Ok(Err(mcp::CallError::Rejected(reason))) => {
+                Err(format!("Dataverse write was rejected: {reason}"))
+            }
+            Ok(Err(error)) => {
+                self.drop_session(Resource::Dataverse).await;
+                let error = mcp_error(Resource::Dataverse, error);
+                self.mark(Resource::Dataverse, &error);
+                Err(format!(
+                    "Dataverse write outcome is uncertain ({}); check MSX before retrying",
+                    error.message()
+                ))
+            }
+            Err(_) => {
+                self.drop_session(Resource::Dataverse).await;
+                Err("Dataverse write timed out; outcome is uncertain — check MSX before retrying".into())
+            }
+        }
     }
 
     /// Discovered (all) and allowlisted tool names of a live session, for diagnostics.

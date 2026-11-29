@@ -1024,6 +1024,12 @@ impl Tomlook {
                 ai::Notice::CustomerMsx { id, customer, result } => {
                     self.receive_customer_msx(id, customer, result)
                 }
+                ai::Notice::MsxActivityCreated { id, customer, result } => {
+                    self.receive_msx_activity(id, customer, result)
+                }
+                ai::Notice::MsxMilestoneCreated { id, customer, result } => {
+                    self.receive_msx_milestone(id, customer, result)
+                }
                 ai::Notice::CustomerAccounts { id, result } => self.receive_customer_accounts(id, result),
                 ai::Notice::CustomerResearch { id, result } => self.receive_customer_research(id, result),
                 ai::Notice::Stopped => {
