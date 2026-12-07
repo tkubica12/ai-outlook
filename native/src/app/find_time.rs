@@ -824,15 +824,13 @@ impl Tomlook {
                 });
             });
         if confirm {
-            if !blockers.is_empty() || draft.cancel {
-                if let Some(account) = self.calendar_owner.clone() {
-                    self.command(Command::ReleaseBlockers {
-                        account, proposal: draft.proposal.clone(),
-                        events: blockers.iter().filter_map(|blocker| blocker.event_id.clone()).collect(),
-                        cancel: draft.cancel,
-                    });
-                }
-                self.messages_open = !blockers.is_empty();
+            if (!blockers.is_empty() || draft.cancel)
+                && let Some(account) = self.calendar_owner.clone() {
+                self.command(Command::ReleaseBlockers {
+                    account, proposal: draft.proposal.clone(),
+                    events: blockers.iter().filter_map(|blocker| blocker.event_id.clone()).collect(),
+                    cancel: draft.cancel,
+                });
             }
         } else if open && !back {
             self.blocker_release = Some(draft);

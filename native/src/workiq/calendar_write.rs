@@ -83,7 +83,8 @@ pub trait Api: Send + Sync {
     async fn schema(&self, create: bool) -> Result<(), String>;
     async fn capability(&self, change: &Change) -> Result<(), String> {
         match change {
-            Change::Category(_) | Change::ClearCategory | Change::Follow(_) | Change::Text(_) => self.schema(false).await,
+            Change::Category(_) | Change::ClearCategory | Change::Follow(_) | Change::Text(_)
+            | Change::Reschedule { .. } => self.schema(false).await,
             Change::Buffer { .. } => self.schema(true).await,
             _ => Err("Calendar provider has no verified meeting action capability".into()),
         }
@@ -570,6 +571,16 @@ fn verified(event: &Event, operation: &Operation) -> bool {
                 && crate::scheduler::fingerprint(event) == crate::scheduler::fingerprint(&expected)
         }
         Change::Delete => false,
+        Change::Reschedule { start, end } => {
+            if event.id != operation.event.id || event.start != *start || event.end != *end {
+                return false;
+            }
+            let mut expected = original;
+            // Keep the provider's representation of the verified instants for the comparison.
+            expected.start = event.start;
+            expected.end = event.end;
+            crate::scheduler::fingerprint(event) == crate::scheduler::fingerprint(&expected)
+        }
         Change::Buffer {
             title,
             start,
@@ -592,6 +603,10 @@ fn verified(event: &Event, operation: &Operation) -> bool {
 
 fn event_path(id: &str) -> Result<String, String> {
     super::event_path(id)
+}
+
+fn graph_utc(time: &chrono::DateTime<chrono::FixedOffset>) -> Value {
+    json!({"dateTime":time.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%S%.f").to_string(),"timeZone":"UTC"})
 }
 
 fn request(
@@ -632,6 +647,10 @@ fn request(
             "update_entity",
             json!({"entityUrl":event_path(&operation.event.id)?, "jsonBody":json!({"categories":crate::recommendations::replacement_categories(&operation.event, None)}).to_string()}),
         ),
+        Change::Reschedule { start, end } => {
+            let body = json!({"start":graph_utc(start),"end":graph_utc(end)});
+            ("update_entity", json!({"entityUrl":event_path(&operation.event.id)?, "jsonBody":body.to_string()}))
+        }
         Change::Delete => (
             "delete_entity",
             json!({"entityUrl":event_path(&operation.event.id)?}),
@@ -668,12 +687,8 @@ fn request(
             end,
             category,
         } => {
-            let utc = |time: &chrono::DateTime<chrono::FixedOffset>| {
-                json!({
-                "dateTime":time.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%S%.f").to_string(),"timeZone":"UTC"})
-            };
             let mut body = json!({
-                "subject":title,"start":utc(start),"end":utc(end),"showAs":"busy",
+                "subject":title,"start":graph_utc(start),"end":graph_utc(end),"showAs":"busy",
                 "isReminderOn":false,"categories":category.iter().cloned().collect::<Vec<_>>(),
                 "transactionId":operation.recommendation.id,
             });
@@ -772,6 +787,16 @@ impl Api for Connection {
                 Ok(())
             }
             Change::Category(_) | Change::ClearCategory => Api::schema(self, false).await,
+            Change::Reschedule { .. } => {
+                let schema = discover_schema(self, false).await?;
+                let schema = schema.get("data").unwrap_or(&schema);
+                let writable = |name| schema_property(schema, schema, name, 0)
+                    .is_none_or(|property| property.get("readOnly") != Some(&Value::Bool(true)));
+                if !compatible_schema(schema, false) || !writable("start") || !writable("end") {
+                    return Err("Calendar provider has no compatible writable event time schema; nothing was submitted".into());
+                }
+                Ok(())
+            }
             Change::Follow(_) => {
                 let schema = discover_schema(self, false).await?;
                 let schema = schema.get("data").unwrap_or(&schema);
@@ -1755,6 +1780,11 @@ mod tests {
                     self.removed.store(true, Ordering::Relaxed);
                     return Ok(operation.event.id.clone());
                 }
+                Change::Reschedule { start, end } => {
+                    event.start = start.with_timezone(&Utc).fixed_offset();
+                    event.end = end.with_timezone(&Utc).fixed_offset();
+                    event.extra.insert("type".into(), json!("exception"));
+                }
                 Change::Buffer {
                     title,
                     start,
@@ -2144,6 +2174,38 @@ mod tests {
             change,
             recommendation,
         }
+    }
+
+    #[tokio::test]
+    async fn reschedule_patches_only_the_organized_occurrence_time_and_verifies_the_instants() {
+        let original = manual_operation(Change::Delete, true).event;
+        let change = Change::Reschedule {
+            start: original.start + chrono::Duration::minutes(90),
+            end: original.end + chrono::Duration::minutes(120),
+        };
+        let operation = manual_operation(change.clone(), true);
+        let wire = request(&operation, false).unwrap();
+        assert_eq!(wire.name, "update_entity");
+        let body: Value = serde_json::from_str(wire.arguments.unwrap()["jsonBody"].as_str().unwrap()).unwrap();
+        let mut keys = body.as_object().unwrap().keys().collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, ["end", "start"]);
+        assert_eq!(body["start"]["timeZone"], "UTC");
+        let api = Fake::new(&operation);
+        let Outcome::Applied(event) = execute(&api, &operation).await else { panic!("Reschedule did not verify") };
+        let Change::Reschedule { start, end } = change.clone() else { unreachable!() };
+        assert_eq!((event.start, event.end), (start, end));
+        assert_eq!(api.writes.load(Ordering::SeqCst), 1);
+        let mut mismatch = Fake::new(&operation);
+        mismatch.mismatch = true;
+        assert!(matches!(execute(&mismatch, &operation).await, Outcome::Review(_)));
+        let mut invitation = operation.event.clone();
+        invitation.extra.insert("isOrganizer".into(), json!(false));
+        assert!(crate::recommendations::validate_manual_change(&invitation, &change).is_err());
+        let unchanged = Change::Reschedule { start: operation.event.start, end: operation.event.end };
+        assert!(crate::recommendations::validate_manual_change(&operation.event, &unchanged).is_err());
+        let reversed = Change::Reschedule { start: operation.event.end, end: operation.event.start };
+        assert!(crate::recommendations::validate_manual_change(&operation.event, &reversed).is_err());
     }
 
     fn acceptance_operation() -> Operation {

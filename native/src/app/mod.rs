@@ -189,6 +189,8 @@ pub struct Tomlook {
     /// Proposal and event-creation approval of a confirmed proposal time, until it is verified.
     proposal_confirmation: Option<(String, String)>,
     time_drag: Option<(NaiveDate, u16, u16)>,
+    /// An owned meeting being moved or resized on the timeline.
+    card_drag: Option<calendar::CardDrag>,
     activity_filter: ActivityFilter,
     insights_expanded: bool,
     feedback: FeedbackUi,
@@ -500,6 +502,7 @@ impl Tomlook {
             blocker_release: None,
             proposal_confirmation: None,
             time_drag: None,
+            card_drag: None,
             activity_filter: ActivityFilter::All,
             insights_expanded: false,
             feedback: FeedbackUi::default(),

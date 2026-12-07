@@ -3830,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "tomlook"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

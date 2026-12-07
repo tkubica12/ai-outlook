@@ -1,6 +1,18 @@
 use super::*;
+use super::event_editor::clock;
 use super::feedback::Panel;
 use super::settings::insight_state;
+
+/// A local `date HH:MM - HH:MM` (with the end date when it differs).
+fn time_range(start: &chrono::DateTime<chrono::FixedOffset>, end: &chrono::DateTime<chrono::FixedOffset>) -> String {
+    let start = start.with_timezone(&Local);
+    let end = end.with_timezone(&Local);
+    if start.date_naive() == end.date_naive() {
+        format!("{} {} - {}", start.format("%d.%m."), start.format("%H:%M"), end.format("%H:%M"))
+    } else {
+        format!("{} - {}", start.format("%d.%m. %H:%M"), end.format("%d.%m. %H:%M"))
+    }
+}
 
 /// `feedback(ui, true)` adds header controls; `feedback(ui, false)` adds content below the header.
 fn insight_section(
@@ -62,6 +74,41 @@ pub(super) struct MeetingActionDraft {
     pub(super) change: tomlook::recommendations::Change,
     calendar_snapshot: Arc<Calendar>,
     unchanged: bool,
+    /// Local day, start and end minutes edited for a reschedule.
+    schedule: Option<(NaiveDate, u16, u16)>,
+}
+
+/// Local day and minutes (end may be 1440) shown when moving a meeting, rounded to 15 minutes.
+pub(super) fn schedule_of(start: chrono::DateTime<chrono::FixedOffset>, end: chrono::DateTime<chrono::FixedOffset>)
+    -> (NaiveDate, u16, u16) {
+    use chrono::Timelike;
+    let start = start.with_timezone(&Local);
+    let end = end.with_timezone(&Local);
+    let round = |minutes: u32| u16::try_from((minutes + 7) / 15 * 15).unwrap_or(1440);
+    let first = round(start.hour() * 60 + start.minute()).min(1425);
+    let duration = u16::try_from(((end - start).num_minutes() + 7) / 15 * 15).unwrap_or(1440).max(15);
+    (start.date_naive(), first, (first + duration).min(1440))
+}
+
+/// The instants of a local day and minutes; `None` in a nonexistent local time.
+pub(super) fn schedule_times(day: NaiveDate, start: u16, end: u16)
+    -> Option<(chrono::DateTime<chrono::FixedOffset>, chrono::DateTime<chrono::FixedOffset>)> {
+    use chrono::TimeZone;
+    let at = |minutes: u16| {
+        let date = day.checked_add_days(chrono::Days::new(u64::from(minutes / 1440)))?;
+        let time = chrono::NaiveTime::from_hms_opt(u32::from(minutes % 1440 / 60), u32::from(minutes % 60), 0)?;
+        Local.from_local_datetime(&date.and_time(time)).earliest().map(|time| time.fixed_offset())
+    };
+    Some((at(start)?, at(end)?)).filter(|(start, end)| end > start)
+}
+
+/// Whether the user may edit, move or resize this meeting: a timed occurrence they organize.
+pub(super) fn editable(event: &Event) -> bool {
+    event.extra.get("isOrganizer").and_then(serde_json::Value::as_bool) == Some(true)
+        && !event.is_all_day
+        && event.extra.get("isCancelled").and_then(serde_json::Value::as_bool) != Some(true)
+        && matches!(event.extra.get("type").and_then(serde_json::Value::as_str),
+            Some("singleInstance" | "occurrence" | "exception"))
 }
 
 impl Tomlook {
@@ -101,12 +148,17 @@ impl Tomlook {
             *category = tomlook::recommendations::acceptance_category(&event,
                 &tomlook::recommendations::known_categories(&self.calendar));
         }
+        let schedule = match &change {
+            tomlook::recommendations::Change::Reschedule { start, end } => Some(schedule_of(*start, *end)),
+            _ => None,
+        };
         self.meeting_action = Some(MeetingActionDraft {
             event,
             account,
             change,
             calendar_snapshot: self.calendar.clone(),
             unchanged: true,
+            schedule,
         });
     }
 
@@ -315,6 +367,8 @@ impl Tomlook {
         let action = match &draft.change {
             Change::Respond { response, .. } => response.label(),
             Change::Delete => "Delete event",
+            Change::Reschedule { .. } => "Change meeting time",
+            Change::Text(edit) if edit.body.is_none() => "Rename meeting",
             _ => "Confirm calendar change",
         };
         egui::Window::new(format!("{}?", language.text(action)))
@@ -329,6 +383,64 @@ impl Tomlook {
                 }
                 ui.add_space(8.0);
                 match &mut draft.change {
+                    Change::Text(edit) if edit.body.is_none() && edit.title.is_some() => {
+                        let label = ui.label(language.text("Event title"));
+                        let title = edit.title.get_or_insert_default();
+                        let response = ui.add(egui::TextEdit::singleline(title)
+                            .id(Id::new("meeting-action-title")).desired_width(f32::INFINITY).char_limit(500))
+                            .labelled_by(label.id);
+                        if draft.schedule.is_none() && ui.memory(|memory| memory.focused().is_none()) {
+                            response.request_focus();
+                        }
+                        if draft.event.attendee_count() > 0 {
+                            ui.weak(language.text("Attendees receive the updated meeting."));
+                        }
+                    }
+                    Change::Reschedule { start, end } => {
+                        ui.label(format!("{}: {}", language.text("Current time"), time_range(&draft.event.start, &draft.event.end)));
+                        let (mut day, mut first, mut last) = draft.schedule.unwrap_or_else(|| schedule_of(*start, *end));
+                        let mut changed = false;
+                        ui.horizontal(|ui| {
+                            if ui.small_button("◀").on_hover_text(language.text("Previous day")).clicked() {
+                                day = day.pred_opt().unwrap_or(day);
+                                changed = true;
+                            }
+                            ui.strong(language.date(day, true));
+                            if ui.small_button("▶").on_hover_text(language.text("Next day")).clicked() {
+                                day = day.succ_opt().unwrap_or(day);
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(language.text("Start"));
+                            ui.strong(clock(first));
+                        });
+                        if ui.add(egui::Slider::new(&mut first, 0..=1425).step_by(15.0).show_value(false)
+                            .text(language.text("Start"))).changed() {
+                            // Moving the start keeps the duration, like dragging the meeting.
+                            let duration = last.saturating_sub(draft.schedule.map_or(first, |(_, old, _)| old));
+                            last = (first + duration).clamp(first + 15, 1440);
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(language.text("End"));
+                            ui.strong(clock(last));
+                        });
+                        if ui.add(egui::Slider::new(&mut last, 15..=1440).step_by(15.0).show_value(false)
+                            .text(language.text("End"))).changed() {
+                            changed = true;
+                        }
+                        if last <= first { last = (first + 15).min(1440); }
+                        draft.schedule = Some((day, first, last));
+                        if changed && let Some((new_start, new_end)) = schedule_times(day, first, last) {
+                            *start = new_start;
+                            *end = new_end;
+                        }
+                        ui.label(format!("{}: {}", language.text("New time"), time_range(start, end)));
+                        if draft.event.attendee_count() > 0 {
+                            ui.weak(language.text("Attendees receive the updated meeting time."));
+                        }
+                    }
                     Change::Document(_) | Change::Text(_) => {
                         ui.label(language.text("Review AI-proposed edits in Messages."));
                         return;
@@ -396,9 +508,18 @@ impl Tomlook {
                 if let Change::Respond { comment, send_response: false, .. } = &mut confirmed_change {
                     comment.clear();
                 }
-                let validation = tomlook::recommendations::validate_manual_change(&draft.event, &confirmed_change);
+                if let Change::Text(edit) = &mut confirmed_change
+                    && let Some(title) = &mut edit.title {
+                    *title = title.trim().to_owned();
+                }
+                let same_title = matches!(&confirmed_change, Change::Text(edit)
+                    if edit.body.is_none() && edit.title.as_deref() == Some(draft.event.title.as_str()));
+                let validation = tomlook::recommendations::validate_manual_change(&draft.event, &confirmed_change)
+                    .and_then(|()| if same_title { Err("The meeting already has this title; nothing was changed".into()) } else { Ok(()) });
+                let untouched = same_title || matches!(&confirmed_change, Change::Reschedule { start, end }
+                    if *start == draft.event.start && *end == draft.event.end);
                 if !unchanged { ui.label(language.text("Meeting or account changed; close this dialog and review the current meeting.")); }
-                if let Err(error) = &validation { ui.label(language.text(error)); }
+                if let Err(error) = &validation && !untouched { ui.label(language.text(error)); }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     confirm = ui.add_enabled(unchanged && validation.is_ok() && self.workiq_ready && self.ai.is_some(),
@@ -438,7 +559,14 @@ impl Tomlook {
             });
         });
         ui.add_space(12.0);
-        ui.heading(&event.title);
+        let can_edit = editable(&event);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(&event.title);
+            if can_edit && ui.small_button("✏").on_hover_text(language.text("Rename meeting")).clicked() {
+                self.choose_meeting_action(event.clone(), tomlook::recommendations::Change::Text(
+                    tomlook::changes::TextEdit { title: Some(event.title.clone()), body: None }));
+            }
+        });
         if ended { ui.strong(language.text("Meeting ended")); }
         if event.extra.get("sensitivity").and_then(serde_json::Value::as_str) == Some("private") {
             ui.weak(language.text("Private event"));
@@ -488,15 +616,21 @@ impl Tomlook {
         if event.unconfirmed() {
             ui.weak(language.text(event.response_label()));
         }
-        ui.label(if event.is_all_day {
-            language.text("All day").into_owned()
+        if event.is_all_day {
+            ui.label(language.text("All day"));
         } else {
-            format!(
-                "{} - {}",
-                event.start.with_timezone(&Local).format("%H:%M"),
-                event.end.with_timezone(&Local).format("%H:%M")
-            )
-        });
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} - {}",
+                    event.start.with_timezone(&Local).format("%H:%M"),
+                    event.end.with_timezone(&Local).format("%H:%M")
+                ));
+                if can_edit && ui.small_button("✏").on_hover_text(language.text("Change meeting time")).clicked() {
+                    self.choose_meeting_action(event.clone(),
+                        tomlook::recommendations::Change::Reschedule { start: event.start, end: event.end });
+                }
+            });
+        }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if !event.location.is_empty() {

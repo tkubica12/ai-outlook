@@ -466,7 +466,15 @@ pub enum Change {
         end: DateTime<FixedOffset>,
         category: Option<String>,
     },
+    /// Moves or resizes one occurrence of a timed meeting the user organizes.
+    Reschedule {
+        start: DateTime<FixedOffset>,
+        end: DateTime<FixedOffset>,
+    },
 }
+
+/// Longest interval a manual reschedule may span.
+pub const RESCHEDULE_MAX_DAYS: i64 = 14;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum MeetingResponse {
@@ -543,6 +551,21 @@ pub fn validate_manual_change(event: &Event, change: &Change) -> Result<(), Stri
     }
     match change {
         Change::Text(edit) => edit.validate(event),
+        Change::Reschedule { start, end } => {
+            if event.extra.get("isOrganizer").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Err("Only meetings you organize can be moved".into());
+            }
+            if event.is_all_day {
+                return Err("All-day events cannot be moved here; edit them in Outlook".into());
+            }
+            if *end <= *start || *end - *start > chrono::Duration::days(RESCHEDULE_MAX_DAYS) {
+                return Err("A meeting must end after it starts and last at most 14 days".into());
+            }
+            if *start == event.start && *end == event.end {
+                return Err("The meeting already has this time; nothing was changed".into());
+            }
+            Ok(())
+        }
         Change::Buffer { title, start, end, category } => {
             let seconds = (*end - *start).num_seconds();
             if event.is_all_day || !event.accepted() || logistics_buffer(event)

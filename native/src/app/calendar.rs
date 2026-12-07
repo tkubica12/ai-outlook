@@ -55,6 +55,7 @@ impl Tomlook {
     pub(super) fn shortcuts(&mut self, context: &egui::Context) {
         if !context.input(|input| input.focused) {
             self.time_drag = None;
+            self.card_drag = None;
         }
         let consume = |modifiers, key| context.input_mut(|input| input.consume_key(modifiers, key));
         if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::Q) {
@@ -88,6 +89,7 @@ impl Tomlook {
                 || self.blocker_release.take().is_some()
                 || self.find_time.take().is_some()
                 || self.time_drag.take().is_some()
+                || self.card_drag.take().is_some()
                 || self.meeting_action.take().is_some()
                 || self.meeting_menu.take().is_some()
                 || self.date_drag.take().is_some()
@@ -1143,6 +1145,7 @@ impl Tomlook {
                         egui::Sense::hover(),
                     );
                     let line = ui.visuals().widgets.noninteractive.bg_stroke;
+                    let mut handles = Vec::new();
                     for hour in first as i32..=last as i32 {
                         let y = rect.top() + (hour as f32 - first) * 58.0;
                         ui.painter().text(
@@ -1246,12 +1249,141 @@ impl Tomlook {
                                     );
                                     cards.push(card);
                                     self.event_card(ui, slot.event, card);
+                                    let visible = card.intersect(ui.clip_rect());
+                                    if visible.is_positive() && meeting::editable(&self.calendar.events[slot.event]) {
+                                        handles.push((slot.event, visible));
+                                    }
                                 }
                                 self.select_event_time(ui, *date, lane_rect, &cards);
                             });
                     }
+                    let columns = egui::Rect::from_min_max(egui::pos2(rect.left() + 48.0, rect.top()), rect.max)
+                        .intersect(ui.clip_rect());
+                    self.drag_event_card(ui, rect, columns, &dates, day_width, &handles);
                 });
             });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CardDragMode { Move, Start, End }
+
+/// An owned meeting held on the timeline; it becomes a confirmed reschedule after release.
+#[derive(Clone, Debug)]
+pub(super) struct CardDrag {
+    pub(super) event: usize,
+    pub(super) mode: CardDragMode,
+    origin: egui::Pos2,
+    /// Minutes between the meeting start and the grab point.
+    grab: i32,
+    pub(super) moved: bool,
+    pub(super) day: NaiveDate,
+    pub(super) start: u16,
+    pub(super) end: u16,
+}
+
+/// Edge band of a card that resizes instead of moving it.
+const RESIZE_EDGE: f32 = 6.0;
+
+impl Tomlook {
+    /// Moves (also to another day column) or resizes an owned meeting with 15-minute snapping.
+    pub(super) fn drag_event_card(&mut self, ui: &mut egui::Ui, rect: egui::Rect, columns: egui::Rect,
+        dates: &[NaiveDate], day_width: f32, handles: &[(usize, egui::Rect)]) {
+        let blocked = self.event_draft.is_some() || self.meeting_action.is_some() || self.meeting_menu.is_some()
+            || self.invitations.bulk.is_some() || self.find_time.is_some() || self.blocker_release.is_some()
+            || self.messages_open || self.settings || self.preferences_open || self.connection_panel.is_some()
+            || self.palette || self.time_drag.is_some();
+        if blocked || dates.is_empty() { self.card_drag = None; return; }
+        let (focused, events, hover) = ui.input(|input| (input.focused, input.events.clone(), input.pointer.hover_pos()));
+        if !focused { self.card_drag = None; return; }
+        let mode_at = |card: egui::Rect, pos: egui::Pos2| if card.height() >= 3.0 * RESIZE_EDGE && pos.y - card.top() <= RESIZE_EDGE {
+            CardDragMode::Start
+        } else if card.height() >= 3.0 * RESIZE_EDGE && card.bottom() - pos.y <= RESIZE_EDGE {
+            CardDragMode::End
+        } else {
+            CardDragMode::Move
+        };
+        let minute = |y: f32| ((y - rect.top()) / 58.0 * 60.0 / 15.0).round() as i32 * 15;
+        for input in events {
+            match input {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers }
+                    if !modifiers.any() => {
+                    let Some(&(index, card)) = handles.iter().find(|(_, card)| card.contains(pos)) else { continue; };
+                    let event = &self.calendar.events[index];
+                    let (day, start, end) = meeting::schedule_of(event.start, event.end);
+                    // Meetings crossing midnight keep their time editor; the timeline moves one day at a time.
+                    if (event.end - event.start).num_minutes() > 1440 || !dates.contains(&day) { continue; }
+                    self.card_drag = Some(CardDrag { event: index, mode: mode_at(card, pos), origin: pos,
+                        grab: minute(pos.y) - i32::from(start), moved: false, day, start, end });
+                }
+                egui::Event::PointerMoved(pos) => {
+                    let Some(drag) = &mut self.card_drag else { continue; };
+                    if !drag.moved && pos.distance(drag.origin) < 6.0 { continue; }
+                    drag.moved = true;
+                    let Some(event) = self.calendar.events.get(drag.event) else { self.card_drag = None; continue; };
+                    let (day, start, end) = meeting::schedule_of(event.start, event.end);
+                    let at = minute(pos.y).clamp(0, 1440);
+                    match drag.mode {
+                        CardDragMode::Move => {
+                            let duration = i32::from(end - start);
+                            let column = ((pos.x - rect.left() - 48.0) / day_width).floor()
+                                .clamp(0.0, (dates.len() - 1) as f32) as usize;
+                            let first = (at - drag.grab).clamp(0, 1440 - duration.min(1440));
+                            drag.day = dates[column];
+                            drag.start = first as u16;
+                            drag.end = (first + duration).min(1440) as u16;
+                        }
+                        CardDragMode::Start => {
+                            drag.day = day;
+                            drag.start = at.min(i32::from(end) - 15).max(0) as u16;
+                            drag.end = end;
+                        }
+                        CardDragMode::End => {
+                            drag.day = day;
+                            drag.start = start;
+                            drag.end = at.max(i32::from(start) + 15).min(1440) as u16;
+                        }
+                    }
+                }
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    let Some(drag) = self.card_drag.take() else { continue; };
+                    let Some(event) = self.calendar.events.get(drag.event).cloned() else { continue; };
+                    if drag.moved
+                        && let Some((start, end)) = meeting::schedule_times(drag.day, drag.start, drag.end)
+                        && (start != event.start || end != event.end) {
+                        self.selected = Some(drag.event);
+                        self.choose_meeting_action(event, tomlook::recommendations::Change::Reschedule { start, end });
+                    }
+                }
+                egui::Event::PointerGone => { self.card_drag = None; }
+                _ => {}
+            }
+        }
+        if let Some(drag) = &self.card_drag && drag.moved {
+            ui.ctx().set_cursor_icon(match drag.mode {
+                CardDragMode::Move => egui::CursorIcon::Grabbing,
+                _ => egui::CursorIcon::ResizeVertical,
+            });
+            if let Some(column) = dates.iter().position(|date| *date == drag.day) {
+                let x = rect.left() + 48.0 + column as f32 * day_width;
+                let preview = egui::Rect::from_min_max(
+                    egui::pos2(x + 4.0, rect.top() + f32::from(drag.start) / 60.0 * 58.0),
+                    egui::pos2(x + day_width - 4.0, rect.top() + f32::from(drag.end) / 60.0 * 58.0),
+                );
+                let painter = ui.painter().with_clip_rect(columns);
+                painter.rect_filled(preview, 4, self.accent().gamma_multiply(0.25));
+                painter.rect_stroke(preview, 4, Stroke::new(1.5, self.accent()), egui::StrokeKind::Inside);
+                painter.text(preview.left_top() + Vec2::new(6.0, 3.0), egui::Align2::LEFT_TOP,
+                    format!("{} - {}", event_editor::clock(drag.start), event_editor::clock(drag.end)),
+                    egui::FontId::proportional(11.0), ui.visuals().strong_text_color());
+            }
+        } else if let Some(pos) = hover
+            && let Some(&(_, card)) = handles.iter().find(|(_, card)| card.contains(pos)) {
+            ui.ctx().set_cursor_icon(match mode_at(card, pos) {
+                CardDragMode::Move => egui::CursorIcon::Grab,
+                _ => egui::CursorIcon::ResizeVertical,
+            });
+        }
     }
 }
 

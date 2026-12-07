@@ -111,6 +111,7 @@ impl Tomlook {
                 Some(Change::Document(edit)) => edit.document.label(),
                 Some(Change::Text(_)) => "Edit meeting text",
                 Some(Change::Buffer { .. }) => "Add travel buffer",
+                Some(Change::Reschedule { .. }) => "Change meeting time",
                 _ => recommendation.suggestion.kind.label(),
             },
             RecommendationKind::Category => "Change category",
@@ -213,7 +214,7 @@ impl Tomlook {
                                     .show(ui, |ui| { ui.label(RichText::new(category).strong().size(16.0).color(color)); });
                             });
                         }
-                        Change::Buffer { start, end, .. } => {
+                        Change::Buffer { start, end, .. } | Change::Reschedule { start, end } => {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(format!("{} – {}",
                                     start.with_timezone(&Local).format("%H:%M"), end.with_timezone(&Local).format("%H:%M")))

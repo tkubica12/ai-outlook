@@ -118,7 +118,7 @@ fn invitation_bulk_actions_confirm_exact_pending_occurrences_in_important_and_ot
                 assert!(events.iter().any(|event| event.extra["type"] == "occurrence"));
                 assert!(events.iter().all(|event| event.status == "notResponded"));
                 assert!(app.invitations.marked.is_empty() && app.invitations.bulk.is_none());
-                assert!(app.messages_open);
+                assert!(!app.messages_open, "Background results must not open Messages by themselves");
                 assert!(receiver.try_recv().is_err());
                 assert!(ai.try_recv().is_err());
             }
@@ -1063,6 +1063,52 @@ fn empty_time_click_drag_reverse_midnight_and_cancel_preserve_exact_selection_wi
         output.textures_delta.clear();
         assert!(app.event_draft.is_none());
         assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn owned_timeline_card_moves_across_days_and_resizes_into_a_confirmation_only() {
+    use chrono::TimeZone;
+    let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
+    let local = |date: NaiveDate, hour| Local.from_local_datetime(&date.and_hms_opt(hour, 0, 0).unwrap())
+        .earliest().unwrap().fixed_offset();
+    let next = day.succ_opt().unwrap();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(48.0 + 400.0, 24.0 * 58.0));
+    let card = egui::Rect::from_min_max(egui::pos2(52.0, 582.0), egui::pos2(245.0, 636.0));
+    let bottom = egui::pos2(150.0, 634.0);
+    for (organizer, from, to, expected) in [
+        (true, card.center(), card.center() + Vec2::new(200.0, 58.0), Some((local(next, 11), local(next, 12)))),
+        (true, bottom, bottom + Vec2::new(0.0, 58.0), Some((local(day, 10), local(day, 12)))),
+        (false, card.center(), card.center() + Vec2::new(200.0, 58.0), None),
+    ] {
+        let (mut app, _, mut commands) = assistant_fixture();
+        let mut event = tomlook::calendar::fixture(1).remove(0);
+        event.is_all_day = false;
+        event.start = local(day, 10);
+        event.end = local(day, 11);
+        event.extra.insert("type".into(), serde_json::json!("singleInstance"));
+        event.extra.insert("isOrganizer".into(), serde_json::json!(organizer));
+        app.calendar = Arc::new(Calendar::build(vec![event], [day].into(), Vec::new()).unwrap());
+        app.calendar_owner = Some("owner".into());
+        let handles: Vec<_> = if meeting::editable(&app.calendar.events[0]) { vec![(0, card)] } else { Vec::new() };
+        let context = egui::Context::default();
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(from), pointer(from, true)],
+            vec![egui::Event::PointerMoved(to)], vec![pointer(to, false)]] {
+            let mut output = context.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 1600.0))),
+                events, ..Default::default()
+            }, |ui| app.drag_event_card(ui, rect, rect, &[day, next], 200.0, &handles));
+            output.textures_delta.clear();
+        }
+        let change = app.meeting_action.as_ref().map(|draft| draft.change.clone());
+        match expected {
+            Some((start, end)) => assert_eq!(change, Some(tomlook::recommendations::Change::Reschedule { start, end })),
+            None => assert!(change.is_none(), "Meetings organized by others cannot be dragged"),
+        }
+        assert!(app.card_drag.is_none());
+        assert!(commands.try_recv().is_err(), "Dragging only opens the confirmation");
     }
 }
 

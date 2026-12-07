@@ -433,7 +433,6 @@ impl Tomlook {
                 Ok(()) => {
                     self.invitations.marked.clear();
                     self.invitations.selection_anchor = None;
-                    self.messages_open = true;
                 }
                 Err(error) => {
                     self.error = Some(error.into());

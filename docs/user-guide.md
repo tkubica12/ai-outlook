@@ -168,6 +168,17 @@ are read-only. Every change is verified by reading it back; results and
 uncertain outcomes appear in **Messages**. An unavailable action stays visible
 with the reason on hover.
 
+**Editing meetings you organize.** For your own timed meetings and BLOCKERs
+(single events, occurrences, exceptions), the detail pane shows a pencil next
+to the title (rename) and next to the time (change day, start and end in
+15-minute steps). In the calendar you can also drag such a meeting to another
+time or day column, or drag its top or bottom edge to change start or end;
+Escape cancels the drag. Each change opens a confirmation first; only the
+changed time or title is written, attendees receive the update, and moving
+one occurrence turns it into an exception. Meetings organized by others,
+all-day events and meetings longer than a day cannot be dragged. Editing the
+description stays in Outlook.
+
 The two Ask AI actions also work from **Shift+F10** and **Meeting actions**.
 They switch directly to **Thorough**, bypassing Auto, and preserve unsent questions.
 They require an AI connection and do not change the calendar or send messages.
@@ -338,7 +349,9 @@ evidence. Ask can draft tasks (**Add to tasks**) and e-mails (**Copy**,
 ## Recommendations and Messages
 
 The bell in the status bar opens **Messages**: recommendations, event
-creation results, scheduling proposals, applied changes and errors.
+creation results, scheduling proposals, applied changes and errors. Messages
+never opens by itself after background work such as creating travel blocks;
+open it when you want to check results.
 
 Fresh Insights can add up to four recommendations: a category, short or
 advance preparation time, travel before or after an offsite meeting, missing

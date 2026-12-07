@@ -112,7 +112,7 @@ fn selected_times(start: u16, end: u16) -> (u16, u16) {
     (first, if last > first { last } else { (first + 30).min(1440) })
 }
 
-fn clock(minutes: u16) -> String {
+pub(super) fn clock(minutes: u16) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
@@ -952,7 +952,6 @@ impl Tomlook {
                     account, draft: Box::new(value), parent: draft.parent.clone().map(Box::new),
                 }).is_ok());
                 if submitted {
-                    self.messages_open = true;
                     // A confirmed proposal time offers to release its BLOCKERs once the invitation is verified.
                     if let (Some((proposal, _)), Some(record)) = (draft.proposal.clone(), record) {
                         self.proposal_confirmation = Some((proposal, record.id));
