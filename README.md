@@ -24,6 +24,8 @@ personal calendar, customer records or live AI output are shown.*
   that were never synchronized show **Not synced**, never "free".
 - New appointments by click or drag, with Private, Teams and travel blocks;
   categories, **Follow**, invitation responses, cancel and delete.
+- Per-day freshness, **Settings → Change history** with confirmed undo for
+  eligible edits, and local **Diagnostics** for sync and AI preparation.
 - Keeps working in the Windows tray; one instance per profile.
 
 **AI preparation and Ask**
@@ -83,8 +85,9 @@ personal calendar, customer records or live AI output are shown.*
    Microsoft; never download single DLLs from other sites.
 
 The executable is not code-signed yet, so Windows SmartScreen may warn on the
-first start. Updates are different: Tomlook checks GitHub Releases once a day,
-accepts only releases whose manifest carries a valid Ed25519 signature and
+first start. Updates are different: Tomlook checks the signed manifest
+directly on GitHub Releases daily, without using the GitHub REST API.
+It accepts only releases whose manifest carries a valid Ed25519 signature and
 whose files match the signed SHA-256 hashes, and installs them when you choose
 **Restart now** or exit Tomlook.
 

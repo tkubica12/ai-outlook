@@ -190,50 +190,24 @@ fn only_strictly_newer_semantic_versions_are_offered() {
 }
 
 #[test]
-fn latest_release_ignores_drafts_and_requires_exact_github_assets() {
-    let release = |draft: bool, prerelease: bool, url: &str| {
-        serde_json::json!({
-            "tag_name": "v9.1.0",
-            "draft": draft,
-            "prerelease": prerelease,
-            "assets": [
-                {"name": "tomlook-update.json", "size": 400, "browser_download_url": url},
-                {"name": "tomlook-update.json.sig", "size": 89,
-                 "browser_download_url": "https://github.com/tkubica12/ai-outlook/releases/download/v9.1.0/tomlook-update.json.sig"},
-            ]
-        })
-        .to_string()
-    };
-    let exact =
-        "https://github.com/tkubica12/ai-outlook/releases/download/v9.1.0/tomlook-update.json";
-    assert!(
-        updater::parse_release(release(true, false, exact).as_bytes())
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        updater::parse_release(release(false, true, exact).as_bytes())
-            .unwrap()
-            .is_none()
-    );
-    let stable = updater::parse_release(release(false, false, exact).as_bytes())
-        .unwrap()
-        .unwrap();
-    assert_eq!(stable.version.to_string(), "9.1.0");
+fn only_newer_signed_releases_use_the_exact_versioned_archive() {
+    let (pair, public) = key_pair();
+    let bytes = manifest_json("9.1.0", b"archive", b"executable");
+    let signature = sign(&pair, bytes.as_bytes());
+    let stable = updater::verify_manifest(bytes.as_bytes(), &signature, &[&public]).unwrap();
+    let current = semver::Version::new(9, 0, 0);
     assert_eq!(
-        stable.asset("tomlook-update.json").unwrap(),
-        (exact.to_string(), 400)
+        stable.newer_archive(&current).unwrap().as_deref(),
+        Some("https://github.com/tkubica12/ai-outlook/releases/download/v9.1.0/Tomlook-v9.1.0-win-x64.zip")
     );
-    assert!(stable.asset("tomlook-update.json.sig").is_ok());
-    assert!(stable.asset("Tomlook-v9.1.0-win-x64.zip").is_err());
-    let moved = updater::parse_release(
-        release(false, false, "https://example.com/tomlook-update.json").as_bytes(),
-    )
-    .unwrap()
-    .unwrap();
-    assert!(moved.asset("tomlook-update.json").is_err());
-    assert!(updater::parse_release(br#"{"tag_name":"latest","assets":[]}"#).is_err());
-    assert!(updater::parse_release(b"<html>").is_err());
+    for current in [semver::Version::new(9, 1, 0), semver::Version::new(10, 0, 0)] {
+        assert_eq!(stable.newer_archive(&current).unwrap(), None);
+    }
+    let next = manifest_json("9.2.0", b"different archive", b"executable");
+    assert_eq!(updater::verify_manifest(next.as_bytes(), &signature, &[&public]).unwrap_err(), updater::INVALID_SIGNATURE);
+    let mut invalid = stable;
+    invalid.archive.name = "../other.zip".into();
+    assert!(invalid.newer_archive(&current).is_err());
 }
 
 #[test]

@@ -393,7 +393,7 @@ mod tests {
         }
         event.extra.insert("iCalUId".into(), "metadata-enriched-after-success".into());
         let calendar = Calendar::build(vec![event.clone()], calendar.coverage, vec![]).unwrap();
-        worker.commands.send(Command::WorkiqCalendar {calendar:Arc::new(calendar),account:account.into()}).unwrap();
+        worker.commands.send(Command::WorkiqCalendar {started:std::time::Instant::now(),calendar:Arc::new(calendar),account:account.into()}).unwrap();
         worker.commands.send(Command::PrepareNow(event.id.clone())).unwrap();
         worker.commands.send(Command::Detail {revision:42,id:event.id.clone()}).unwrap();
         let until = Instant::now() + Wait::from_secs(5);

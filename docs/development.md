@@ -118,6 +118,18 @@ measurement modes, so it can be built while `tomlook.exe` runs.
 Measurement modes disable providers, notifications and updates, and refuse
 normal profiles and existing output files.
 
+Run `pwsh -File .\scripts\measure-native.ps1` on a quiet Windows desktop.
+It builds the two release-mode probes offline and runs both corpus sizes.
+The acceptance calendar uses the fixture anchor for Today, not the PC date.
+Each size must complete 1,000 actions (p95 at most 50 ms, maximum 100 ms).
+The median of three launches to the first presented calendar frame must be
+at most 2 s. A separate disposable fixture measures one-row and 50-row
+patches, including snapshot construction and commit (one warm-up and seven
+samples each, median budgets 250 and 300 ms), then checks the persisted
+calendar. These are local regression budgets, not provider latency targets.
+The script prints the temporary directory containing reports and synthetic
+profiles. `package-release.ps1 -Publish` runs this gate before signing.
+
 ## Probes and diagnostics
 
 Run with `Invoke-Cargo 'run --locked --offline --bin <name> -- <arguments>'`.
@@ -136,7 +148,11 @@ None of them calls a model or writes to a calendar.
 | `calendar-fixture`, `seed-fixture` | Seed measurement profiles (see above) |
 | `release-sign` | Update manifest signing (see below) |
 
-Live checks are ignored tests that use the saved app-owned sign-ins and write
+To verify only the current public release manifest and signature with the
+actual updater client, run `Invoke-Cargo 'test --locked --offline --lib updater::live_signed_release_without_api -- --ignored --exact --nocapture'`.
+It needs network access but no account, downloads no ZIP and stages nothing.
+
+Live provider checks are ignored tests that use the saved app-owned sign-ins and write
 a private result file. Run one at a time, for example
 `Invoke-Cargo 'test --locked --offline --test insights_live -- --ignored --nocapture'`:
 

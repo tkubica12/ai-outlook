@@ -663,12 +663,12 @@ fn updates(inputs: &Inputs) -> Item {
     let mut details = vec![
         Detail::new("Current version", env!("CARGO_PKG_VERSION")),
         Detail::new(
-            "Last check",
+            "Last successful check",
             status
                 .checked_at
                 .or(inputs.update_checked_at)
                 .map(local)
-                .unwrap_or_else(|| "Not checked yet.".into()),
+                .unwrap_or_else(|| "No successful check yet.".into()),
         ),
     ];
     let latest = status

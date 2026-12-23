@@ -123,6 +123,58 @@ fn deletion(event: &Event) -> Value {
 }
 
 #[test]
+fn late_visible_and_background_reads_cannot_revert_a_verified_move_or_reuse_its_approval() {
+    use tomlook::workiq::connection::calendar_write::Outcome;
+    let original = event("move", "Planning", 3);
+    let (_root, store, worker, mut commands) = start(vec![original.clone()]);
+    let started = Instant::now();
+    let until = started + Wait::from_secs(10);
+    let (id, range) = loop {
+        if let Ok(ai::Command::SyncWorkiq { id, range }) = commands.try_recv() {
+            break (id, range);
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Wait::from_millis(5));
+    };
+    let days = (0..=(range.last - range.first).num_days()).map(|i| range.first + Duration::days(i)).collect();
+    let old = Arc::new(Calendar::build(vec![original.clone()], days, vec![]).unwrap());
+    let mut moved = original.clone();
+    moved.start += Duration::hours(2);
+    moved.end += Duration::hours(2);
+    let change = Change::Reschedule { start: moved.start, end: moved.end };
+    worker.commands.send(Command::ConfirmMeetingAction {
+        event: Box::new(original.clone()), account: OWNER.into(), change,
+    }).unwrap();
+    let ai::Command::CalendarChange { operation, reply, wake, .. } = next_write(&mut commands) else { panic!() };
+    let approval = operation.recommendation.id.clone();
+    reply.blocking_send(ai::CalendarResult { id: approval.clone(), outcome: Outcome::Applied(Box::new(moved.clone())) }).unwrap();
+    wake.send(Command::Wake).unwrap();
+    let snapshot = wait(&worker, |a| a.recommendations.get(&approval).is_some_and(|r| r.state == ChangeState::Applied));
+    assert_eq!(store.calendar().unwrap().events[0], moved);
+    worker.commands.send(Command::CalendarSyncResult { id, range, result: Ok((old.clone(), OWNER.into())) }).unwrap();
+    worker.commands.send(Command::WorkiqCalendar { started, account: OWNER.into(), calendar: old }).unwrap();
+    let undo = snapshot.recommendations[&approval].undo.clone().unwrap().change;
+    assert_eq!(undo, Change::Reschedule { start: original.start, end: original.end });
+    for (account, change) in [("other@example.invalid", undo.clone()), (OWNER, Change::ClearCategory), (OWNER, undo.clone())] {
+        worker.commands.send(Command::ConfirmUndo { id: approval.clone(), account: account.into(), change }).unwrap();
+    }
+    let ai::Command::CalendarChange { operation, reply, wake, verify_only } = next_write(&mut commands) else { panic!() };
+    assert!(!verify_only);
+    assert_eq!(operation.event, moved);
+    assert_eq!(operation.change, undo);
+    let second = operation.recommendation.id.clone();
+    assert_ne!(approval, second);
+    reply.blocking_send(ai::CalendarResult { id: second.clone(), outcome: Outcome::Applied(Box::new(original.clone())) }).unwrap();
+    wake.send(Command::Wake).unwrap();
+    let current = wait(&worker, |a| a.recommendations.get(&second).is_some_and(|r| r.state == ChangeState::Applied));
+    assert!(current.recommendations[&approval].undo.is_none());
+    worker.commands.send(Command::ConfirmUndo { id: approval, account: OWNER.into(), change: undo }).unwrap();
+    stop(worker);
+    no_writes(&mut commands);
+    assert_eq!(store.calendar().unwrap().events[0], original);
+}
+
+#[test]
 fn ai_calendar_creation_is_persistent_pending_until_exact_single_use_button_approval() {
     let (root, store, worker, mut commands) = start(vec![]);
     let request = creation();
@@ -241,7 +293,7 @@ fn ai_calendar_changed_blocker_cannot_consume_the_old_deletion_approval() {
     wait(&worker, |activity| activity.recommendations.contains_key(&id));
     blocker.title = "Confirmed final meeting".into();
     let calendar = Calendar::build(vec![blocker.clone()], store.calendar().unwrap().coverage, vec![]).unwrap();
-    worker.commands.send(Command::WorkiqCalendar { account: OWNER.into(), calendar: Arc::new(calendar) }).unwrap();
+    worker.commands.send(Command::WorkiqCalendar { started: std::time::Instant::now(), account: OWNER.into(), calendar: Arc::new(calendar) }).unwrap();
     wait(&worker, |activity| activity.recommendations[&id].state == ChangeState::Expired);
     worker.commands.send(Command::ConfirmRecommendation { id, change: Change::Delete }).unwrap();
     stop(worker);
@@ -260,6 +312,7 @@ fn ai_calendar_inflight_removal_cannot_change_the_new_accounts_calendar() {
     let other = event("same-id", "Other account's appointment", 3);
     let calendar = Calendar::build(vec![other.clone()], store.calendar().unwrap().coverage, vec![]).unwrap();
     worker.commands.send(Command::WorkiqCalendar {
+        started: std::time::Instant::now(),
         account: "other@example.invalid".into(), calendar: Arc::new(calendar),
     }).unwrap();
     wait(&worker, |activity| activity.task_account.as_deref() == Some("other@example.invalid"));

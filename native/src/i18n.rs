@@ -154,6 +154,7 @@ fn capture<'a>(pattern: &str, text: &'a str) -> Option<Vec<&'a str>> {
 }
 
 pub const TEXTS: &[(&str, &str)] = &[
+    ("Choose an unambiguous local time and a duration of up to 24 hours.", "Zvolte jednoznačný místní čas a délku nejvýše 24 hodin."),
     ("Invitations", "Pozvánky"),
     ("Previous invitations", "Předchozí pozvánky"),
     ("Next invitations", "Další pozvánky"),
@@ -1593,6 +1594,17 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ),
     ("Recommendations", "Doporučení"),
     ("Diagnostics", "Diagnostika"),
+    ("Change history", "Historie změn"),
+    ("Undo change", "Vrátit změnu"),
+    ("Only verified, unchanged meetings can be restored. Undo always needs a new confirmation.", "Vrátit lze jen ověřené změny, pokud se schůzka mezitím nezměnila. Vrácení vždy vyžaduje nové potvrzení."),
+    ("Connect WorkIQ and check that the meeting has not changed.", "Připojte WorkIQ a ověřte, že se schůzka nezměnila."),
+    ("Latest samples since launch. Times include waiting for the worker.", "Poslední měření od spuštění. Časy zahrnují čekání na zpracování."),
+    ("Visible calendar read (WorkIQ)", "Načtení zobrazených dnů (WorkIQ)"),
+    ("Save calendar snapshot", "Uložení kalendáře"),
+    ("Insights queue wait", "Čekání ve frontě na přípravu"),
+    ("Insights request (AI)", "Příprava schůzky (AI)"),
+    ("No sample yet", "Zatím bez měření"),
+    ("Latest errors", "Poslední chyby"),
     ("Meeting", "Schůzka"),
     ("Make time to prepare", "Vyhradit čas na přípravu"),
     (
@@ -2227,6 +2239,8 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ("Declined", "Odmítnuto"),
     ("All day", "Celý den"),
     ("Not synced", "Nenačteno"),
+    ("Up to date", "Aktuální"),
+    ("Out of date", "Zastaralé"),
     ("CATEGORIES", "KATEGORIE"),
     ("All meetings", "Všechny schůzky"),
     ("KEYBOARD", "KLÁVESOVÉ ZKRATKY"),
@@ -2596,6 +2610,7 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ),
     ("Check now", "Zkontrolovat nyní"),
     ("Not checked yet.", "Zatím nezkontrolováno."),
+    ("No successful check yet.", "Zatím neproběhla žádná úspěšná kontrola."),
     ("Checking GitHub Releases...", "Kontroluji GitHub Releases…"),
     ("Restart now", "Restartovat nyní"),
     ("Release notes", "Poznámky k vydání"),
@@ -2606,8 +2621,12 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ("Open release page", "Otevřít stránku vydání"),
     ("Tomlook is up to date.", "Tomlook je aktuální."),
     (
-        "Tomlook makes at most one unauthenticated request per day to the GitHub Releases API. No account, calendar or usage data is sent.",
-        "Tomlook se nejvýše jednou denně anonymně dotáže rozhraní GitHub Releases API. Neodesílá žádné údaje o účtu, kalendáři ani používání.",
+        "Tomlook downloads the update manifest and its signature directly from GitHub Releases without signing in. No account, calendar or usage data is sent.",
+        "Tomlook stahuje manifest aktualizace a jeho podpis přímo z GitHub Releases bez přihlášení. Neodesílá žádné údaje o účtu, kalendáři ani používání.",
+    ),
+    (
+        "Automatic checks run daily. Temporary failures are retried after one hour.",
+        "Automatická kontrola probíhá denně. Při dočasné chybě ji Tomlook zopakuje za hodinu.",
     ),
     (
         "An update is installed only with a valid Tomlook release signature and matching SHA-256 hashes.",
@@ -2662,12 +2681,12 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
         "GitHub Releases není dostupný; zkontrolujte připojení a zkuste to znovu.",
     ),
     (
-        "GitHub API rate limit reached; Tomlook will try again later.",
-        "GitHub API dočasně omezil počet požadavků; Tomlook to zkusí později.",
+        "GitHub temporarily limited release downloads. Try again later.",
+        "GitHub dočasně omezil stahování vydání. Zkuste to později.",
     ),
     (
-        "No published Tomlook release was found.",
-        "Nenašlo se žádné zveřejněné vydání Tomlooku.",
+        "The signed update archive is missing from GitHub Releases.",
+        "Na GitHub Releases chybí archiv podepsané aktualizace.",
     ),
     (
         "The latest release has no signed update information.",
@@ -2676,14 +2695,6 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     (
         "A GitHub response exceeded its size limit; the update was rejected.",
         "Odpověď GitHubu překročila povolenou velikost; aktualizace byla odmítnuta.",
-    ),
-    (
-        "Signed update information does not match the GitHub release; the update was rejected.",
-        "Podepsané informace o aktualizaci neodpovídají vydání na GitHubu; aktualizace byla odmítnuta.",
-    ),
-    (
-        "GitHub returned an unreadable release description.",
-        "GitHub vrátil nečitelný popis vydání.",
     ),
     (
         "Signed update information is not readable.",
@@ -3760,7 +3771,6 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ("Activity created and verified in MSX.", "Aktivita vytvořena a ověřena v MSX."),
     ("Activity created in MSX (read-back pending).", "Aktivita vytvořena v MSX (zpětné ověření čeká)."),
     ("Milestone:", "Milník:"),
-    ("Subject", "Předmět"),
     ("Due date (YYYY-MM-DD)", "Termín (YYYY-MM-DD)"),
     ("Due date was adjusted to stay on or before the milestone due date.", "Termín byl upraven tak, aby nebyl po termínu milníku."),
     ("Activity type", "Typ aktivity"),
@@ -3963,7 +3973,7 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ("WorkIQ account", "Účet WorkIQ"),
     ("Reason", "Důvod"),
     ("Last test notification", "Poslední zkušební oznámení"),
-    ("Last check", "Poslední kontrola"),
+    ("Last successful check", "Poslední úspěšná kontrola"),
     ("Latest release", "Nejnovější vydání"),
     ("Azure CLI", "Azure CLI"),
     ("Visual C++ runtime", "Runtime Visual C++"),
@@ -4162,7 +4172,8 @@ const PATTERNS: &[(&str, &str)] = &[
     ("Sync {}/{} · retrying", "Načteno {0}/{1} · opakuji"),
     ("Sync {}/{}", "Načteno {0}/{1}"),
     ("Update {} ready", "Aktualizace {0} připravena"),
-    ("Last checked: {}", "Poslední kontrola: {0}"),
+    ("Last successful check: {}", "Poslední úspěšná kontrola: {0}"),
+    ("Last attempt: {}", "Poslední pokus: {0}"),
     ("Downloading {}: {} of {} MB", "Stahuji {0}: {1} z {2} MB"),
     ("Verifying {}...", "Ověřuji {0}…"),
     (

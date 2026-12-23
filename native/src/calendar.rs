@@ -22,7 +22,7 @@ pub fn person_email(person: &str) -> Option<String> {
     .then(|| email.to_ascii_lowercase())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub id: String,
     pub title: String,
@@ -195,6 +195,24 @@ impl Event {
         }
         digest.update(b"tomlook-readonly-v1");
         format!("{:x}", digest.finalize())
+    }
+
+    /// Only for read-only research. Calendar approvals always use the original event.
+    pub(crate) fn normalize_for_insights(&mut self) {
+        self.title = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.location = self.location.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.attendees.sort_unstable();
+    }
+
+    pub(crate) fn insight_fingerprint(&self) -> String {
+        let mut event = self.clone();
+        event.normalize_for_insights();
+        event.fingerprint()
+    }
+
+    pub(crate) fn matches_insights(&self, payload: &serde_json::Value) -> bool {
+        payload["tomlook_event_fingerprint"].as_str()
+            .is_some_and(|key| key == self.fingerprint() || key == self.insight_fingerprint())
     }
 
     pub fn all_day_like(&self) -> bool {

@@ -16,6 +16,45 @@ fn snapshot(day_offset: i64, title: &str) -> Calendar {
 }
 
 #[test]
+fn incremental_writes_leave_other_rows_untouched_and_failed_batches_are_atomic() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(root.path()).unwrap();
+    let owner = "owner@example.invalid";
+    store.save_workiq_calendar(&snapshot(0, "Before"), owner).unwrap();
+    let current = store.save_workiq_calendar(&snapshot(7, "Other week"), owner).unwrap();
+    let stamps = store.calendar_sync_days().unwrap();
+    let connection = rusqlite::Connection::open(root.path().join("tomlook.db")).unwrap();
+    connection.execute_batch("CREATE TRIGGER preserve_other BEFORE DELETE ON calendar WHEN old.id='fixture-7'
+        BEGIN SELECT RAISE(ABORT, 'unrelated event deleted'); END;
+        CREATE TRIGGER preserve_days BEFORE DELETE ON coverage BEGIN SELECT RAISE(ABORT, 'coverage removed'); END;").unwrap();
+    let mut edited = current.events[0].clone();
+    edited.title = "Edited".into();
+    assert!(store.patch_calendar(Some(&current), owner, &[edited.clone(), edited.clone()], &[]).is_err());
+    assert_eq!(store.calendar().unwrap().events, current.events);
+    store.save_calendar_event(&edited, owner).unwrap();
+    assert_eq!(store.calendar_sync_days().unwrap(), stamps);
+    assert_eq!(store.calendar().unwrap().events[0], edited);
+    store.save_workiq_calendar(&snapshot(0, "Refreshed"), owner).unwrap();
+    let saved = store.remove_calendar_event(&edited.id, owner).unwrap();
+    assert_eq!(saved.events, [current.events[1].clone()]);
+    assert_eq!(saved.coverage, current.coverage);
+}
+
+#[test]
+fn unsent_questions_are_local_scoped_and_removed_when_submitted() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(root.path()).unwrap();
+    let drafts = [("".into(), "Global".into()), ("event-1".into(), "Meeting".into())].into();
+    store.save_ask_drafts("first", &drafts).unwrap();
+    drop(store);
+    let mut store = Store::open(root.path()).unwrap();
+    assert!(store.ask_drafts("other").unwrap().is_empty());
+    assert_eq!(store.ask_drafts("first").unwrap(), drafts);
+    store.save_ask_drafts("first", &Default::default()).unwrap();
+    assert!(store.ask_drafts("first").unwrap().is_empty());
+}
+
+#[test]
 fn snapshots_merge_replace_and_survive_restart_without_cross_account_mixing() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Store::open(root.path()).unwrap();

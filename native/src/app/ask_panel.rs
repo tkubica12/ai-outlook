@@ -7,6 +7,71 @@ fn ask_viewport() -> egui::ViewportId {
 }
 
 impl Tomlook {
+    /// Only unsent text is kept, never the conversation or model output. The empty
+    /// context is the global editor; meeting drafts use the provider event ID.
+    pub(super) fn save_drafts(&mut self, context: &egui::Context, force: bool) -> bool {
+        if self.assistant_detached {
+            match self.detached_ask.try_lock() {
+                Ok(shared) if shared.view.revision == self.assistant_revision
+                    && shared.view.context.as_ref().map(|e| &e.id) == self.assistant_context.as_ref().map(|e| &e.id)
+                    && shared.synced_question == self.question && shared.view.question != self.question =>
+                {
+                    self.question.clone_from(&shared.view.question);
+                }
+                Err(std::sync::TryLockError::WouldBlock) if force => {
+                    self.error = Some("Ask is updating. Try changing context again.".into());
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let active = self.assistant_context.as_ref().map(|e| e.id.as_str()).unwrap_or("");
+        if !self.preview && self.draft_owner.is_none()
+            && let Some(owner) = &self.calendar_owner
+            && self.activity.task_account.as_ref() == Some(owner)
+        {
+            self.draft_owner = Some(owner.clone());
+            self.saved_questions = (*self.activity.ask_drafts).clone();
+            for (key, text) in &self.saved_questions {
+                if key == active {
+                    if self.question.is_empty() { self.question.clone_from(text); }
+                } else if key.is_empty() || self.calendar.event_index(key).is_some() {
+                    let id = (!key.is_empty()).then(|| key.clone());
+                    let state = self.assistant_states.entry(id).or_default();
+                    if state.question.is_empty() { state.question.clone_from(text); }
+                }
+            }
+        }
+        let questions = || std::iter::once((active, self.question.as_str()))
+            .chain(self.assistant_states.iter().map(|(key, state)| (key.as_deref().unwrap_or(""), state.question.as_str())))
+            .filter(|(_, text)| !text.is_empty());
+        let changed = self.draft_owner.is_some() && (self.saved_questions.len() != questions().count()
+            || questions().any(|(key, text)| self.saved_questions.get(key).map(String::as_str) != Some(text)));
+        let followup = self.followup.dirty && self.followup.editing.as_ref().is_some_and(|draft| draft.validate().is_ok());
+        if !changed && !followup {
+            self.autosave_due = None;
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let due = *self.autosave_due.get_or_insert(now + std::time::Duration::from_millis(600));
+        let cleared = self.question.is_empty() && self.saved_questions.contains_key(active);
+        if !force && !cleared && now < due {
+            context.request_repaint_after(due - now);
+            return true;
+        }
+        self.autosave_due = None;
+        if changed && let Some(owner) = self.draft_owner.clone() {
+            let drafts: BTreeMap<String, String> = questions().map(|(key, text)| (key.to_owned(), text.to_owned())).collect();
+            if !self.try_command(Command::SaveAskDrafts { account: owner, drafts: drafts.clone() }) {
+                context.request_repaint_after(std::time::Duration::from_millis(600));
+                return false;
+            }
+            self.saved_questions = drafts;
+        }
+        if followup { self.flush_followup(); }
+        !followup || !self.followup.dirty
+    }
+
     pub(super) fn ai_command(&mut self, command: ai::Command) -> bool {
         match self
             .ai
@@ -809,6 +874,7 @@ impl Tomlook {
                     return;
                 }
             };
+            let before = shared.view.question.clone();
             let action = if class == egui::ViewportClass::EmbeddedWindow {
                 shared.failure = Some(
                     "Separate Ask windows are not supported by this renderer. Ask remains docked."
@@ -833,6 +899,9 @@ impl Tomlook {
                         .inner
                 }
             };
+            if shared.view.question != before {
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
             if let Some(action) = action {
                 match output.try_send(shared.view.input(action)) {
                     Ok(()) => {

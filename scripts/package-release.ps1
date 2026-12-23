@@ -62,6 +62,7 @@ $exe = Join-Path $native 'target\release\tomlook.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'native\target\release\tomlook.exe is missing.' }
 $built = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
 if ($built -ne $version) { throw "The built executable reports version $built, expected $version." }
+if ($Publish) { & (Join-Path $PSScriptRoot 'measure-native.ps1') }
 
 function Get-NoticeId([string]$text) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($text)

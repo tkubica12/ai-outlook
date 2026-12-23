@@ -33,7 +33,7 @@ impl Window {
         })
     }
 
-    fn fresh(&self, day: NaiveDate, stamps: &Freshness, now: DateTime<Utc>) -> bool {
+    pub fn fresh(&self, day: NaiveDate, stamps: &Freshness, now: DateTime<Utc>) -> bool {
         let ttl = if (day - self.today).num_days().abs() <= 14 {
             Duration::minutes(15)
         } else {

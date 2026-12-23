@@ -445,7 +445,7 @@ fn invitation_cards_wrap_long_titles_dates_and_organizers_within_the_real_sideba
 fn settings_content_has_clear_padding_from_navigation_in_both_sections_and_themes() {
     for dark in [true, false] {
         for language in [tomlook::i18n::Language::En, tomlook::i18n::Language::Cs] {
-            for section in [PreferencesSection::Setup, PreferencesSection::Display, PreferencesSection::Notifications, PreferencesSection::Prompts, PreferencesSection::Msx, PreferencesSection::Updates] {
+            for section in [PreferencesSection::Setup, PreferencesSection::Display, PreferencesSection::Notifications, PreferencesSection::Prompts, PreferencesSection::Msx, PreferencesSection::Updates, PreferencesSection::Diagnostics, PreferencesSection::History] {
                 let mut app = Tomlook::initial(None, None, None);
                 app.preferences.dark = dark;
                 app.preferences.language = language;
@@ -476,6 +476,8 @@ fn settings_content_has_clear_padding_from_navigation_in_both_sections_and_theme
                     PreferencesSection::Prompts => "AI prompts",
                     PreferencesSection::Msx => "MSX and Azure consumption",
                     PreferencesSection::Updates => "Updates",
+                    PreferencesSection::Diagnostics => "Diagnostics",
+                    PreferencesSection::History => "Change history",
                 });
                 let content = output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::epaint::Shape::Text(text)
@@ -1064,6 +1066,150 @@ fn empty_time_click_drag_reverse_midnight_and_cancel_preserve_exact_selection_wi
         assert!(app.event_draft.is_none());
         assert!(commands.try_recv().is_err());
     }
+}
+
+#[test]
+fn category_undo_previews_exact_restore_and_requires_fresh_confirmation() {
+    use tomlook::recommendations::{Change, Operation, Recommendation, State, Undo};
+    let (mut app, commands, mut ai, _) = task_fixture(tomlook::i18n::Language::En);
+    let account = app.calendar_owner.clone().unwrap();
+    app.workiq_ready = true;
+    let now = Local::now().fixed_offset();
+    let mut before = tomlook::calendar::fixture(1).remove(0);
+    before.extra.insert("type".into(), "singleInstance".into());
+    before.category = "Office".into();
+    before.extra.insert("categories".into(), serde_json::json!(["Office"]));
+    let mut after = before.clone();
+    after.category = "Call".into();
+    after.extra.insert("categories".into(), serde_json::json!(["Call"]));
+    let change = Change::Category("Call".into());
+    let mut record = Recommendation::from_manual(&before, &account, change.clone(), now).unwrap();
+    let mut operation = Operation { recommendation: record.clone(), event: before, change };
+    record.state = State::Applied;
+    record.undo = Undo::verified(&operation, &after, now);
+    operation.event.extra.insert("categories".into(), serde_json::json!(["Office", "Other"]));
+    assert!(Undo::verified(&operation, &after, now).is_none(), "Never restore only part of a category set");
+    let mut changed = after.clone();
+    changed.title.push_str(" revised");
+    app.calendar = Arc::new(Calendar::build(vec![changed], Default::default(), vec![]).unwrap());
+    app.preview_undo(&record);
+    assert!(app.meeting_action.is_none());
+    app.calendar = Arc::new(Calendar::build(vec![after], Default::default(), vec![]).unwrap());
+    app.preview_undo(&record);
+    let ctx = egui::Context::default();
+    let show: Show = &|app,ui| app.meeting_action_dialog(ui.ctx());
+    let text = settled(&ctx,&mut app,show);
+    assert!(text.contains("Call") && text.contains("Office"));
+    assert!(commands.try_recv().is_err());
+    click_text(&ctx,&mut app,show,"Undo change");
+    assert!(matches!(commands.try_recv(), Ok(Command::ConfirmUndo { id, account:owner, change:Change::Category(category) })
+        if id == record.id && owner == account && category == "Office"));
+    assert!(commands.try_recv().is_err() && ai.try_recv().is_err());
+}
+
+#[test]
+fn calendar_shows_all_month_dates_and_pinned_freshness_at_working_hours() {
+    let mut app = Tomlook::initial(None, None, None);
+    app.anchor = tomlook::calendar::fixture_anchor();
+    app.preferences.language = tomlook::i18n::Language::En;
+    app.preferences.view = View::Month;
+    app.calendar = Arc::new(Calendar::build(tomlook::calendar::fixture(5000),
+        tomlook::calendar::fixture_coverage(), vec![]).unwrap());
+    for size in [Vec2::new(732.0, 518.0), Vec2::new(1138.0, 740.0)] {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default()
+        }, |ui| { app.style(ui.ctx()); app.month(ui); });
+        output.textures_delta.clear();
+        let visible_dates = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text.parse::<u8>().is_ok() && s.clip_rect.contains(t.pos + t.galley.size() * 0.5))).count();
+        assert_eq!(visible_dates, 42);
+    }
+    app.anchor = Local::now().date_naive();
+    app.preferences.view = View::Day;
+    for (covered, fresh, label) in [(false, false, "Not synced"), (true, false, "Out of date"), (true, true, "Up to date")] {
+        let coverage = if covered { [app.anchor].into() } else { Default::default() };
+        app.calendar = Arc::new(Calendar::build(vec![], coverage, vec![]).unwrap());
+        if fresh {
+            Arc::make_mut(&mut app.activity).freshness = Arc::new([(app.anchor,chrono::Utc::now())].into());
+        }
+        let ctx = egui::Context::default();
+        app.timeline_period = None;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(750.,540.))), ..Default::default()
+            }, |ui| app.timeline(ui));
+            output.textures_delta.clear();
+            for expected in [label, "09:00"] {
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == expected && s.clip_rect.contains(t.pos + t.galley.size() * 0.5))), "{expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_only_the_day_preserves_short_and_overnight_meetings() {
+    let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
+    for (minute, duration) in [(605, 50), (1410, 60)] {
+        let (mut app, commands, _, _) = task_fixture(tomlook::i18n::Language::En);
+        let mut event = tomlook::calendar::fixture(1).remove(0);
+        event.is_all_day = false;
+        event.start = meeting::schedule_at(day, minute).unwrap();
+        event.end = event.start + chrono::Duration::minutes(duration);
+        event.extra.insert("type".into(), "singleInstance".into());
+        event.extra.insert("isOrganizer".into(), true.into());
+        let change = tomlook::recommendations::Change::Reschedule { start: event.start, end: event.end };
+        app.calendar = Arc::new(Calendar::build(vec![event.clone()], [day].into(), vec![]).unwrap());
+        app.choose_meeting_action(event.clone(), change);
+        let ctx = egui::Context::default();
+        let show: Show = &|app, ui| app.meeting_action_dialog(ui.ctx());
+        settled(&ctx, &mut app, show);
+        click_text(&ctx, &mut app, show, "▶");
+        assert_eq!(app.meeting_action.unwrap().change, tomlook::recommendations::Change::Reschedule {
+            start: event.start + chrono::Duration::days(1), end: event.end + chrono::Duration::days(1)
+        });
+        assert!(commands.try_recv().is_err());
+        event.end += chrono::Duration::days(1);
+        assert!(!meeting::movable(&event));
+    }
+}
+
+#[test]
+fn dragging_across_a_reordered_snapshot_keeps_identity_and_discards_the_old_detail() {
+    let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
+    let (mut app, commands, _, _) = task_fixture(tomlook::i18n::Language::En);
+    let mut events = tomlook::calendar::fixture(3);
+    for (index, event) in events.iter_mut().enumerate() {
+        event.start = meeting::schedule_at(day, 540 + 60 * index as u16).unwrap();
+        event.end = event.start + chrono::Duration::minutes(50);
+        event.is_all_day = false;
+        event.extra.insert("type".into(), "singleInstance".into());
+        event.extra.insert("isOrganizer".into(), true.into());
+    }
+    let target = events[1].clone();
+    app.calendar = Arc::new(Calendar::build(events.clone(), [day].into(), vec![]).unwrap());
+    app.selected = Some(0);
+    app.briefing = Some(serde_json::json!({"summary":"Previous event"}));
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(248.,1392.));
+    let card = egui::Rect::from_min_max(egui::pos2(52.,582.),egui::pos2(245.,626.));
+    let from = card.center();
+    let to = from + Vec2::new(0.,58.);
+    let pointer = |pos, pressed| egui::Event::PointerButton {pos, button:egui::PointerButton::Primary, pressed, modifiers:Modifiers::NONE};
+    let show: Show = &|app, ui| app.drag_event_card(ui, rect, rect, &[day], 200., &[(1,card)]);
+    draw_with(&ctx, &mut app, vec![pointer(from,true)], show);
+    events.remove(0);
+    app.calendar = Arc::new(Calendar::build(events,[day].into(),vec![]).unwrap());
+    draw_with(&ctx, &mut app, vec![egui::Event::PointerMoved(to),pointer(to,false)], show);
+    let draft = app.meeting_action.unwrap();
+    assert_eq!(draft.event.id, target.id);
+    assert_eq!(draft.change, tomlook::recommendations::Change::Reschedule {
+        start: target.start + chrono::Duration::hours(1), end: target.end + chrono::Duration::hours(1)
+    });
+    assert!(app.briefing.is_none());
+    assert!(matches!(commands.try_recv(), Ok(Command::Detail {id,..}) if id == target.id));
+    assert!(commands.try_recv().is_err());
 }
 
 #[test]
@@ -6137,11 +6283,19 @@ fn update_settings_offer_restart_only_for_verified_staged_updates() {
             )
         );
         assert!(text.contains(language.text("Check now").as_ref()));
+        let attempt = chrono::Utc::now();
+        let previous = attempt - chrono::Duration::days(1);
+        app.preferences.update_checked_at = Some(previous);
         app.update_status = tomlook::updater::Status {
+            attempted_at: Some(attempt),
             error: Some(tomlook::updater::INVALID_SIGNATURE.into()),
             ..Default::default()
         };
         let text = render(&mut app);
+        for (label, time) in [("Last successful check", previous), ("Last attempt", attempt)] {
+            let stamp = time.with_timezone(&Local).format("%d.%m.%Y %H:%M");
+            assert!(text.contains(language.text(&format!("{label}: {stamp}")).as_ref()));
+        }
         assert!(text.contains(language.text(tomlook::updater::INVALID_SIGNATURE).as_ref()));
         assert!(!text.contains(language.text("Restart now").as_ref()));
         assert!(!text.contains(language.text("Open release page").as_ref()));
@@ -6803,6 +6957,38 @@ fn ended_meeting_details_show_its_tasks_and_a_saved_local_follow_up_with_copy_op
             assert!(!matches!(command, ai::Command::FollowUp(_)), "Opening details never drafts an e-mail");
         }
     }
+}
+
+#[test]
+fn exit_saves_pending_followup_and_global_and_meeting_questions_without_submission() {
+    let language = tomlook::i18n::Language::En;
+    let (mut app, receiver, mut ai, _) = task_fixture(language);
+    let account = "owner@example.com";
+    let event = ended_meeting();
+    let request = tomlook::followup::Request::new(1, account, &event, &notes_payload(), language, &[], None).unwrap();
+    let ctx = egui::Context::default();
+    app.calendar = Arc::new(Calendar::build(vec![event.clone()],Default::default(),vec![]).unwrap());
+    app.activity = Arc::new(tomlook::worker::Activity {
+        task_account: Some(account.into()), ask_drafts: Arc::new([("".into(),"Earlier".into())].into()), ..Default::default()
+    });
+    app.save_drafts(&ctx, false);
+    assert_eq!(app.question, "Earlier");
+    assert!(app.switch_assistant_context(Some(event.clone())));
+    app.question = "Unsent".into();
+    app.followup.editing = Some(tomlook::followup::Saved::new(&request, tomlook::followup::Draft {
+        subject:"Subject".into(),body:"Last edit".into()
+    }, chrono::Utc::now()));
+    app.followup.dirty = true;
+    app.save_drafts(&ctx, false);
+    assert!(receiver.try_recv().is_err());
+    let modifiers = Modifiers::CTRL | Modifiers::SHIFT;
+    draw_with(&ctx, &mut app, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key {
+        key:Key::Q, physical_key:None, pressed:true, repeat:false, modifiers,
+    }], &|app, ui| app.shortcuts(ui.ctx()));
+    assert!(matches!(receiver.try_recv(), Ok(Command::SaveAskDrafts { account:owner, drafts })
+        if owner==account && drafts[""]=="Earlier" && drafts[&event.id]=="Unsent"));
+    assert!(matches!(receiver.try_recv(), Ok(Command::SaveFollowUp(saved)) if saved.body=="Last edit"));
+    assert!(ai.try_recv().is_err());
 }
 
 #[test]

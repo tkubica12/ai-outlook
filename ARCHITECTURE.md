@@ -126,11 +126,17 @@ After WorkIQ connects, the storage worker plans reads from one month back to
 six months ahead, visible days first, in windows of at most 42 days (at most
 128 requests, 5,000 events and 16 MiB per operation, two-minute deadline).
 WorkIQ blocks Graph paging tokens, so oversized ranges are split. A complete,
-account-verified batch replaces the cached days atomically; incomplete or
+account-verified batch merges event rows and date stamps atomically; incomplete or
 inconsistent responses are refused and the previous cache is kept. Days within
 two weeks refresh every 15 minutes, others every six hours, with exponential
 backoff on failure. One WorkIQ read slot is reserved for the calendar so
 research cannot starve it.
+
+The worker drops background reads in flight when a read-back changes the
+calendar and requeues visible reads started before that change. Single-event
+and bulk patches update only affected rows, keep coverage unchanged and build
+one replacement snapshot per batch. The fuzzy index shares token lists
+for identical fields and is ready before the first search.
 
 ## Invitation reads and local priority
 
@@ -174,7 +180,9 @@ nearest first.
 
 Each job stores a **fingerprint**: SHA-256 over the analysis revision and the
 event's JSON, excluding the preparation status and local-only fields
-(`bodyPreview`). The analysis revision is a digest of the model, static
+(`bodyPreview`). Research also folds whitespace in titles and locations and
+sorts attendee labels. This normalization never applies to write approvals,
+provider comparisons, or recap identity. The analysis revision is a digest of the model, static
 configuration, prompt policy, Copilot runtime identity and the connected
 WebIQ/GitHub identities. A result is published only if the fingerprint still
 matches; a changed meeting or configuration invalidates old results and
@@ -208,13 +216,19 @@ All writes go through native code, never through model tools:
 
 Local document edits (approved Insights/notes sections) are applied by the
 storage worker in one SQLite transaction together with consuming the approval.
+Verified reversible edits retain the post-write fingerprint and inverse in
+their existing recommendation record. Undo rechecks the account, the exact
+post-write event and the original stored approval before creating a new
+single-use operation; subsequent applied edits invalidate older inverses.
 See [privacy-and-safety.md](docs/privacy-and-safety.md#writes-and-approvals).
 
 ## Update pipeline
 
-`updater.rs` runs on its own thread: GitHub Releases API → download
-`tomlook-update.json` and `.sig` → verify Ed25519 against `TRUSTED_KEYS` →
-parse and validate the manifest → stream the ZIP to a staging file with size
+`updater.rs` runs on its own thread: download `tomlook-update.json` and
+`.sig` directly from `github.com/tkubica12/ai-outlook/releases/latest/download/`
+without REST discovery → verify Ed25519 against `TRUSTED_KEYS` →
+parse and validate the manifest → for a strictly newer version, pin the ZIP
+URL to the signed tag and archive name → stream it to a staging file with size
 and SHA-256 checks → extract only the three allowed entries → verify the
 executable hash → stage in `.tomlook-update\<version>\`. **Restart now** (or a
 normal exit) renames the running exe to `Tomlook.exe.old`, installs the staged

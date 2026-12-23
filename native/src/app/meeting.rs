@@ -4,7 +4,7 @@ use super::feedback::Panel;
 use super::settings::insight_state;
 
 /// A local `date HH:MM - HH:MM` (with the end date when it differs).
-fn time_range(start: &chrono::DateTime<chrono::FixedOffset>, end: &chrono::DateTime<chrono::FixedOffset>) -> String {
+pub(super) fn time_range(start: &chrono::DateTime<chrono::FixedOffset>, end: &chrono::DateTime<chrono::FixedOffset>) -> String {
     let start = start.with_timezone(&Local);
     let end = end.with_timezone(&Local);
     if start.date_naive() == end.date_naive() {
@@ -74,32 +74,31 @@ pub(super) struct MeetingActionDraft {
     pub(super) change: tomlook::recommendations::Change,
     calendar_snapshot: Arc<Calendar>,
     unchanged: bool,
-    /// Local day, start and end minutes edited for a reschedule.
-    schedule: Option<(NaiveDate, u16, u16)>,
+    time_error: bool,
+    undo_id: Option<String>,
 }
 
-/// Local day and minutes (end may be 1440) shown when moving a meeting, rounded to 15 minutes.
+/// Local wall minutes. Snap only the edge the user is actually editing.
 pub(super) fn schedule_of(start: chrono::DateTime<chrono::FixedOffset>, end: chrono::DateTime<chrono::FixedOffset>)
     -> (NaiveDate, u16, u16) {
     use chrono::Timelike;
     let start = start.with_timezone(&Local);
     let end = end.with_timezone(&Local);
-    let round = |minutes: u32| u16::try_from((minutes + 7) / 15 * 15).unwrap_or(1440);
-    let first = round(start.hour() * 60 + start.minute()).min(1425);
-    let duration = u16::try_from(((end - start).num_minutes() + 7) / 15 * 15).unwrap_or(1440).max(15);
-    (start.date_naive(), first, (first + duration).min(1440))
+    let first = (start.hour() * 60 + start.minute()) as u16;
+    let last = (end.date_naive() - start.date_naive()).num_days() * 1440
+        + i64::from(end.hour() * 60 + end.minute());
+    (start.date_naive(), first, u16::try_from(last).unwrap_or(u16::MAX))
 }
 
-/// The instants of a local day and minutes; `None` in a nonexistent local time.
-pub(super) fn schedule_times(day: NaiveDate, start: u16, end: u16)
-    -> Option<(chrono::DateTime<chrono::FixedOffset>, chrono::DateTime<chrono::FixedOffset>)> {
+pub(super) fn schedule_at(day: NaiveDate, minutes: u16) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::TimeZone;
-    let at = |minutes: u16| {
-        let date = day.checked_add_days(chrono::Days::new(u64::from(minutes / 1440)))?;
-        let time = chrono::NaiveTime::from_hms_opt(u32::from(minutes % 1440 / 60), u32::from(minutes % 60), 0)?;
-        Local.from_local_datetime(&date.and_time(time)).earliest().map(|time| time.fixed_offset())
-    };
-    Some((at(start)?, at(end)?)).filter(|(start, end)| end > start)
+    let date = day.checked_add_days(chrono::Days::new(u64::from(minutes / 1440)))?;
+    let time = chrono::NaiveTime::from_hms_opt(u32::from(minutes % 1440 / 60), u32::from(minutes % 60), 0)?;
+    Local.from_local_datetime(&date.and_time(time)).single().map(|time| time.fixed_offset())
+}
+
+pub(super) fn movable(event: &Event) -> bool {
+    editable(event) && event.end - event.start <= chrono::Duration::days(1)
 }
 
 /// Whether the user may edit, move or resize this meeting: a timed occurrence they organize.
@@ -148,18 +147,28 @@ impl Tomlook {
             *category = tomlook::recommendations::acceptance_category(&event,
                 &tomlook::recommendations::known_categories(&self.calendar));
         }
-        let schedule = match &change {
-            tomlook::recommendations::Change::Reschedule { start, end } => Some(schedule_of(*start, *end)),
-            _ => None,
-        };
         self.meeting_action = Some(MeetingActionDraft {
             event,
             account,
             change,
             calendar_snapshot: self.calendar.clone(),
             unchanged: true,
-            schedule,
+            time_error: false,
+            undo_id: None,
         });
+    }
+
+    pub(super) fn preview_undo(&mut self, record: &tomlook::recommendations::Recommendation) {
+        let Some(account) = &self.calendar_owner else { return };
+        let Some(event) = record.undo_target(account, &self.calendar) else { return };
+        let Some(undo) = &record.undo else { return };
+        self.meeting_action = Some(MeetingActionDraft {
+            event: event.clone(), account: account.clone(), change: undo.change.clone(),
+            calendar_snapshot: self.calendar.clone(), unchanged: true, time_error: false,
+            undo_id: Some(record.id.clone()),
+        });
+        self.preferences_open = false;
+        self.messages_open = false;
     }
 
     pub(super) fn meeting_actions(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -365,6 +374,7 @@ impl Tomlook {
         let mut cancel = false;
         let mut confirmed_change = draft.change.clone();
         let action = match &draft.change {
+            _ if draft.undo_id.is_some() => "Undo change",
             Change::Respond { response, .. } => response.label(),
             Change::Delete => "Delete event",
             Change::Reschedule { .. } => "Change meeting time",
@@ -383,13 +393,26 @@ impl Tomlook {
                 }
                 ui.add_space(8.0);
                 match &mut draft.change {
+                    Change::Text(edit) if draft.undo_id.is_some() => {
+                        ui.strong(language.text("After"));
+                        ui.label(edit.title.as_deref().unwrap_or_default());
+                        if draft.event.attendee_count() > 0 {
+                            ui.weak(language.text("Attendees receive the updated meeting."));
+                        }
+                    }
+                    Change::Reschedule { start, end } if draft.undo_id.is_some() => {
+                        ui.label(format!("{}: {}", language.text("New time"), time_range(start, end)));
+                        if draft.event.attendee_count() > 0 {
+                            ui.weak(language.text("Attendees receive the updated meeting time."));
+                        }
+                    }
                     Change::Text(edit) if edit.body.is_none() && edit.title.is_some() => {
                         let label = ui.label(language.text("Event title"));
                         let title = edit.title.get_or_insert_default();
                         let response = ui.add(egui::TextEdit::singleline(title)
                             .id(Id::new("meeting-action-title")).desired_width(f32::INFINITY).char_limit(500))
                             .labelled_by(label.id);
-                        if draft.schedule.is_none() && ui.memory(|memory| memory.focused().is_none()) {
+                        if ui.memory(|memory| memory.focused().is_none()) {
                             response.request_focus();
                         }
                         if draft.event.attendee_count() > 0 {
@@ -398,43 +421,53 @@ impl Tomlook {
                     }
                     Change::Reschedule { start, end } => {
                         ui.label(format!("{}: {}", language.text("Current time"), time_range(&draft.event.start, &draft.event.end)));
-                        let (mut day, mut first, mut last) = draft.schedule.unwrap_or_else(|| schedule_of(*start, *end));
-                        let mut changed = false;
+                        let (mut day, mut first, mut last) = schedule_of(*start, *end);
+                        let original_day = day;
                         ui.horizontal(|ui| {
                             if ui.small_button("◀").on_hover_text(language.text("Previous day")).clicked() {
                                 day = day.pred_opt().unwrap_or(day);
-                                changed = true;
                             }
                             ui.strong(language.date(day, true));
                             if ui.small_button("▶").on_hover_text(language.text("Next day")).clicked() {
                                 day = day.succ_opt().unwrap_or(day);
-                                changed = true;
                             }
                         });
                         ui.horizontal(|ui| {
                             ui.label(language.text("Start"));
                             ui.strong(clock(first));
                         });
-                        if ui.add(egui::Slider::new(&mut first, 0..=1425).step_by(15.0).show_value(false)
-                            .text(language.text("Start"))).changed() {
-                            // Moving the start keeps the duration, like dragging the meeting.
-                            let duration = last.saturating_sub(draft.schedule.map_or(first, |(_, old, _)| old));
-                            last = (first + duration).clamp(first + 15, 1440);
-                            changed = true;
-                        }
+                        let move_start = ui.add(egui::Slider::new(&mut first, 0..=1439).show_value(false)
+                            .text(language.text("Start"))).changed();
                         ui.horizontal(|ui| {
                             ui.label(language.text("End"));
-                            ui.strong(clock(last));
+                            ui.strong(clock(last % 1440));
+                            if last >= 1440 { ui.label(language.date(end.with_timezone(&Local).date_naive(), true)); }
                         });
-                        if ui.add(egui::Slider::new(&mut last, 15..=1440).step_by(15.0).show_value(false)
-                            .text(language.text("End"))).changed() {
-                            changed = true;
+                        let end_limit = 1440.max(last);
+                        let resize = ui.add(egui::Slider::new(&mut last, 0..=end_limit).show_value(false)
+                            .text(language.text("End"))).changed();
+                        if day != original_day || move_start || resize {
+                            use chrono::TimeZone;
+                            let candidate = if resize {
+                                schedule_at(day, (last + 7) / 15 * 15).map(|new_end| (*start, new_end))
+                            } else {
+                                let new_start = if move_start {
+                                    schedule_at(day, ((first + 7) / 15 * 15).min(1425))
+                                } else {
+                                    Local.from_local_datetime(&day.and_time(start.with_timezone(&Local).time()))
+                                        .single().map(|time| time.fixed_offset())
+                                };
+                                new_start.map(|at| (at, at + (*end - *start)))
+                            };
+                            draft.time_error = true;
+                            if let Some((new_start, new_end)) = candidate.filter(|(s, e)| e > s && *e - *s <= chrono::Duration::days(1)) {
+                                *start = new_start;
+                                *end = new_end.with_timezone(&Local).fixed_offset();
+                                draft.time_error = false;
+                            }
                         }
-                        if last <= first { last = (first + 15).min(1440); }
-                        draft.schedule = Some((day, first, last));
-                        if changed && let Some((new_start, new_end)) = schedule_times(day, first, last) {
-                            *start = new_start;
-                            *end = new_end;
+                        if draft.time_error {
+                            ui.colored_label(ui.visuals().error_fg_color, language.text("Choose an unambiguous local time and a duration of up to 24 hours."));
                         }
                         ui.label(format!("{}: {}", language.text("New time"), time_range(start, end)));
                         if draft.event.attendee_count() > 0 {
@@ -508,7 +541,7 @@ impl Tomlook {
                 if let Change::Respond { comment, send_response: false, .. } = &mut confirmed_change {
                     comment.clear();
                 }
-                if let Change::Text(edit) = &mut confirmed_change
+                if draft.undo_id.is_none() && let Change::Text(edit) = &mut confirmed_change
                     && let Some(title) = &mut edit.title {
                     *title = title.trim().to_owned();
                 }
@@ -522,16 +555,17 @@ impl Tomlook {
                 if let Err(error) = &validation && !untouched { ui.label(language.text(error)); }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    confirm = ui.add_enabled(unchanged && validation.is_ok() && self.workiq_ready && self.ai.is_some(),
+                    confirm = ui.add_enabled(unchanged && !draft.time_error && validation.is_ok() && self.workiq_ready && self.ai.is_some(),
                         egui::Button::new(language.text(if matches!(draft.change, Change::Delete) { "Delete" } else { action }))).clicked();
                     cancel = ui.button(language.text("Back")).clicked();
                 });
             });
         if confirm {
-            self.command(Command::ConfirmMeetingAction {
-                event: Box::new(draft.event),
-                account: draft.account,
-                change: confirmed_change,
+            self.command(match draft.undo_id {
+                Some(id) => Command::ConfirmUndo { id, account: draft.account, change: confirmed_change },
+                None => Command::ConfirmMeetingAction {
+                    event: Box::new(draft.event), account: draft.account, change: confirmed_change,
+                },
             });
             self.meeting_action = None;
         } else if !open || cancel {
@@ -625,7 +659,7 @@ impl Tomlook {
                     event.start.with_timezone(&Local).format("%H:%M"),
                     event.end.with_timezone(&Local).format("%H:%M")
                 ));
-                if can_edit && ui.small_button("✏").on_hover_text(language.text("Change meeting time")).clicked() {
+                if movable(&event) && ui.small_button("✏").on_hover_text(language.text("Change meeting time")).clicked() {
                     self.choose_meeting_action(event.clone(),
                         tomlook::recommendations::Change::Reschedule { start: event.start, end: event.end });
                 }

@@ -175,7 +175,7 @@ impl Queue {
                     events.retain(|cached| cached.id != event.id);
                     events.push(event.clone());
                     Calendar::build(events, calendar.coverage.clone(), calendar.warnings.clone())?
-                } else { store.save_calendar_event(event, &next.account)? };
+                } else { store.patch_calendar(Some(calendar), &next.account, std::slice::from_ref(event), &[])? };
                 return Ok(Some(calendar));
             }
             model::Command::Local { action, .. } => {

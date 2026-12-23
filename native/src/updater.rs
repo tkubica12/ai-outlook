@@ -36,10 +36,8 @@ pub const MANIFEST_LIMIT: usize = 64 * 1024;
 pub const ARCHIVE_LIMIT: u64 = 150 * 1024 * 1024;
 pub const AFTER_UPDATE: &str = "--after-update";
 
-const LATEST: &str = "https://api.github.com/repos/tkubica12/ai-outlook/releases/latest";
-const RELEASE_LIMIT: usize = 1024 * 1024;
 const NOTICE_LIMIT: u64 = 16 * 1024 * 1024;
-const API_TIMEOUT: Duration = Duration::from_secs(30);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
@@ -54,13 +52,10 @@ pub const UNSAFE_PATH: &str = "The update archive contains an unsafe path; it wa
 pub const UNEXPECTED_ENTRY: &str =
     "The update archive contains an unexpected entry; it was rejected.";
 const NETWORK: &str = "GitHub Releases could not be reached; check the network and try again.";
-const RATE_LIMITED: &str = "GitHub API rate limit reached; Tomlook will try again later.";
-const NO_RELEASE: &str = "No published Tomlook release was found.";
+const RATE_LIMITED: &str = "GitHub temporarily limited release downloads. Try again later.";
+const NO_ARCHIVE: &str = "The signed update archive is missing from GitHub Releases.";
 const NO_MANIFEST: &str = "The latest release has no signed update information.";
 const OVERSIZED: &str = "A GitHub response exceeded its size limit; the update was rejected.";
-const MISMATCHED_RELEASE: &str =
-    "Signed update information does not match the GitHub release; the update was rejected.";
-const UNREADABLE_RELEASE: &str = "GitHub returned an unreadable release description.";
 const UNREADABLE_MANIFEST: &str = "Signed update information is not readable.";
 const INVALID_MANIFEST: &str = "Signed update information is invalid; the update was rejected.";
 const UNREADABLE_ARCHIVE: &str = "The update archive could not be read; it was discarded.";
@@ -87,11 +82,9 @@ pub const MESSAGES: &[&str] = &[
     UNEXPECTED_ENTRY,
     NETWORK,
     RATE_LIMITED,
-    NO_RELEASE,
+    NO_ARCHIVE,
     NO_MANIFEST,
     OVERSIZED,
-    MISMATCHED_RELEASE,
-    UNREADABLE_RELEASE,
     UNREADABLE_MANIFEST,
     INVALID_MANIFEST,
     UNREADABLE_ARCHIVE,
@@ -211,72 +204,7 @@ pub fn is_newer(candidate: &str, current: &str) -> Result<bool, String> {
     Ok(candidate > current)
 }
 
-#[derive(Deserialize)]
-struct ReleaseAsset {
-    name: String,
-    size: u64,
-    browser_download_url: String,
-}
-
-#[derive(Deserialize)]
-struct ReleaseBody {
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<ReleaseAsset>,
-}
-
-/// A stable GitHub release; the tag is unauthenticated until a signed manifest confirms it.
-pub struct Release {
-    pub tag: String,
-    pub version: semver::Version,
-    assets: Vec<ReleaseAsset>,
-}
-
-impl Release {
-    /// Returns the exact download URL and listed size of a release asset.
-    pub fn asset(&self, name: &str) -> Result<(String, u64), String> {
-        let expected = format!(
-            "https://github.com/{REPOSITORY}/releases/download/{}/{name}",
-            self.tag
-        );
-        let asset = self.assets.iter().find(|asset| asset.name == name).ok_or(
-            if name == MANIFEST_NAME || name == SIGNATURE_NAME {
-                NO_MANIFEST
-            } else {
-                MISMATCHED_RELEASE
-            },
-        )?;
-        if asset.browser_download_url != expected {
-            return Err(MISMATCHED_RELEASE.into());
-        }
-        Ok((expected, asset.size))
-    }
-}
-
-/// Parses `releases/latest`; drafts and prereleases are ignored.
-pub fn parse_release(body: &[u8]) -> Result<Option<Release>, String> {
-    let release: ReleaseBody = serde_json::from_slice(body).map_err(|_| UNREADABLE_RELEASE)?;
-    if release.draft || release.prerelease {
-        return Ok(None);
-    }
-    let version = release
-        .tag_name
-        .strip_prefix('v')
-        .and_then(|version| semver::Version::parse(version).ok())
-        .filter(|version| version.pre.is_empty() && version.build.is_empty())
-        .ok_or(UNREADABLE_RELEASE)?;
-    Ok(Some(Release {
-        tag: release.tag_name,
-        version,
-        assets: release.assets,
-    }))
-}
-
-/// Delay before the first automatic check: one minute after start, at most once per day.
+/// Wait at least a minute after startup and a day after a successful check.
 pub fn first_check_delay(
     since_start: Duration,
     checked_at: Option<DateTime<Utc>>,
@@ -640,6 +568,7 @@ pub struct Status {
     pub revision: u64,
     pub disabled: Option<String>,
     pub activity: Option<Activity>,
+    pub attempted_at: Option<DateTime<Utc>>,
     /// Last successful check.
     pub checked_at: Option<DateTime<Utc>>,
     pub latest: Option<String>,
@@ -754,14 +683,7 @@ impl Drop for Updater {
     }
 }
 
-enum Discovery {
-    UpToDate(Option<String>),
-    Available {
-        manifest: Box<Manifest>,
-        archive_url: String,
-    },
-}
-
+#[derive(Debug)]
 struct Failure {
     message: String,
     retry: Duration,
@@ -853,9 +775,10 @@ impl Worker {
     fn check(&self, runtime: &tokio::runtime::Runtime, client: &reqwest::Client) -> Duration {
         self.update(|status| {
             status.activity = Some(Activity::Checking);
+            status.attempted_at = Some(Utc::now());
             status.error = None;
         });
-        let (manifest, archive_url) = match runtime.block_on(discover(client, &self.current)) {
+        let manifest = match runtime.block_on(discover(client)) {
             Err(failure) => {
                 self.update(|status| {
                     status.activity = None;
@@ -863,19 +786,26 @@ impl Worker {
                 });
                 return failure.retry;
             }
-            Ok(Discovery::UpToDate(latest)) => {
+            Ok(manifest) => manifest,
+        };
+        let archive_url = match manifest.newer_archive(&self.current) {
+            Ok(Some(url)) => url,
+            Ok(None) => {
                 self.update(|status| {
                     status.activity = None;
                     status.checked_at = Some(Utc::now());
-                    status.latest = latest;
+                    status.latest = Some(manifest.version);
                     status.offer = None;
                 });
                 return DAY;
             }
-            Ok(Discovery::Available {
-                manifest,
-                archive_url,
-            }) => (manifest, archive_url),
+            Err(error) => {
+                self.update(|status| {
+                    status.activity = None;
+                    status.error = Some(error);
+                });
+                return DAY;
+            }
         };
         let version = manifest.version.clone();
         let staged = self.shared.lock().staged.clone();
@@ -944,8 +874,7 @@ impl Worker {
                 .create_new(true)
                 .open(&partial)
                 .map_err(|_| Failure::transient(STAGING_FAILED))?;
-            let mut response =
-                send(client, url, "application/octet-stream", ARCHIVE_TIMEOUT).await?;
+            let mut response = send(client, url, ARCHIVE_TIMEOUT, NO_ARCHIVE).await?;
             let total = manifest.archive.size;
             if response
                 .content_length()
@@ -1008,9 +937,7 @@ fn client() -> Result<reqwest::Client, reqwest::Error> {
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let trusted = attempt.url().scheme() == "https"
                 && attempt.url().host_str().is_some_and(|host| {
-                    host == "github.com"
-                        || host == "api.github.com"
-                        || host.ends_with(".githubusercontent.com")
+                    host == "github.com" || host.ends_with(".githubusercontent.com")
                 });
             if attempt.previous().len() >= 5 {
                 attempt.error("too many redirects")
@@ -1026,13 +953,12 @@ fn client() -> Result<reqwest::Client, reqwest::Error> {
 async fn send(
     client: &reqwest::Client,
     url: &str,
-    accept: &str,
     timeout: Duration,
+    missing: &'static str,
 ) -> Result<reqwest::Response, Failure> {
     let response = client
         .get(url)
-        .header(reqwest::header::ACCEPT, accept)
-        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
         .timeout(timeout)
         .send()
         .await
@@ -1041,28 +967,19 @@ async fn send(
     if status.is_success() {
         return Ok(response);
     }
-    let exhausted = response
-        .headers()
-        .get("x-ratelimit-remaining")
-        .is_some_and(|remaining| remaining == "0");
     Err(match status.as_u16() {
         429 => Failure::transient(RATE_LIMITED),
-        403 if exhausted => Failure::transient(RATE_LIMITED),
-        404 => Failure::rejected(NO_RELEASE),
+        404 => Failure::rejected(missing),
         code => Failure::transient(format!("GitHub returned HTTP {code}.")),
     })
 }
 
-async fn fetch(
-    client: &reqwest::Client,
-    url: &str,
-    accept: &str,
-    limit: usize,
-) -> Result<Vec<u8>, Failure> {
-    let mut response = send(client, url, accept, API_TIMEOUT).await?;
+async fn latest_asset(client: &reqwest::Client, name: &str) -> Result<Vec<u8>, Failure> {
+    let url = format!("https://github.com/{REPOSITORY}/releases/latest/download/{name}");
+    let mut response = send(client, &url, METADATA_TIMEOUT, NO_MANIFEST).await?;
     if response
         .content_length()
-        .is_some_and(|length| length > limit as u64)
+        .is_some_and(|length| length > MANIFEST_LIMIT as u64)
     {
         return Err(Failure::rejected(OVERSIZED));
     }
@@ -1072,7 +989,7 @@ async fn fetch(
         .await
         .map_err(|_| Failure::transient(NETWORK))?
     {
-        if body.len() + chunk.len() > limit {
+        if body.len() + chunk.len() > MANIFEST_LIMIT {
             return Err(Failure::rejected(OVERSIZED));
         }
         body.extend_from_slice(&chunk);
@@ -1080,50 +997,27 @@ async fn fetch(
     Ok(body)
 }
 
-async fn discover(
-    client: &reqwest::Client,
-    current: &semver::Version,
-) -> Result<Discovery, Failure> {
-    let body = fetch(client, LATEST, "application/vnd.github+json", RELEASE_LIMIT).await?;
-    let Some(release) = parse_release(&body).map_err(Failure::rejected)? else {
-        return Ok(Discovery::UpToDate(None));
-    };
-    if release.version <= *current {
-        return Ok(Discovery::UpToDate(Some(release.version.to_string())));
+async fn discover(client: &reqwest::Client) -> Result<Manifest, Failure> {
+    let manifest = latest_asset(client, MANIFEST_NAME).await?;
+    let signature = latest_asset(client, SIGNATURE_NAME).await?;
+    verify_manifest(&manifest, &signature, TRUSTED_KEYS).map_err(Failure::rejected)
+}
+
+impl Manifest {
+    /// Pin the archive to the signed tag even if GitHub's latest release changes mid-check.
+    pub fn newer_archive(&self, current: &semver::Version) -> Result<Option<String>, String> {
+        Ok((self.validate()? > *current).then(|| {
+            format!("https://github.com/{REPOSITORY}/releases/download/{}/{}", self.tag, self.archive.name)
+        }))
     }
-    let (manifest_url, _) = release.asset(MANIFEST_NAME).map_err(Failure::rejected)?;
-    let (signature_url, _) = release.asset(SIGNATURE_NAME).map_err(Failure::rejected)?;
-    let manifest = fetch(
-        client,
-        &manifest_url,
-        "application/octet-stream",
-        MANIFEST_LIMIT,
-    )
-    .await?;
-    let signature = fetch(
-        client,
-        &signature_url,
-        "application/octet-stream",
-        MANIFEST_LIMIT,
-    )
-    .await?;
-    let manifest =
-        verify_manifest(&manifest, &signature, TRUSTED_KEYS).map_err(Failure::rejected)?;
-    if manifest.tag != release.tag
-        || !is_newer(&manifest.version, &current.to_string()).unwrap_or(false)
-    {
-        return Err(Failure::rejected(MISMATCHED_RELEASE));
-    }
-    let (archive_url, size) = release
-        .asset(&manifest.archive.name)
-        .map_err(Failure::rejected)?;
-    if size != manifest.archive.size {
-        return Err(Failure::rejected(ARCHIVE_MISMATCH));
-    }
-    Ok(Discovery::Available {
-        manifest: Box::new(manifest),
-        archive_url,
-    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Downloads only the two public release metadata files, without authentication"]
+async fn live_signed_release_without_api() {
+    let manifest = discover(&client().unwrap()).await.unwrap();
+    println!("Verified public release {}", manifest.tag);
 }
 
 /// Release-signing key management for `release-sign`; private key material never leaves DPAPI protection on disk.

@@ -55,10 +55,7 @@ pub fn local_answer(
         };
         let mut text = format!("## {}\n\n", event.title);
         if let Some(payload) = payload {
-            if !demo
-                && payload["tomlook_event_fingerprint"].as_str()
-                    != Some(event.fingerprint().as_str())
-            {
+            if !demo && !event.matches_insights(&payload) {
                 text.push_str(&format!(
                     "**{}**\n\n",
                     language.text("Saved Insights may be stale for this meeting.")
@@ -331,7 +328,8 @@ fn ranked_matches<'a>(
     search: &Search,
 ) -> Result<Vec<(&'a Event, crate::search::Match)>, String> {
     let (from, until) = search.range()?;
-    let query = calendar.search_index.query(&search.query);
+    let index = &calendar.search_index;
+    let query = index.query(&search.query);
     let mut events = calendar
         .events
         .iter()
@@ -348,10 +346,9 @@ fn ranked_matches<'a>(
                 event.end > from && event.start < until
             }
         })
-        .filter_map(|(index, event)| {
-            calendar
-                .search_index
-                .matches(index, &query)
+        .filter_map(|(position, event)| {
+            index
+                .matches(position, &query)
                 .map(|matched| (event, matched))
         })
         .collect::<Vec<_>>();
@@ -449,8 +446,9 @@ impl Cache {
         let document = args.document.unwrap_or(crate::changes::Document::Insights);
         let owner = store.calendar_owner()?.ok_or("Calendar account disappeared")?;
         let saved = store.document(&owner, event, document)?;
-        let current = saved.as_ref().is_some_and(|value| {
-            value["tomlook_event_fingerprint"].as_str() == Some(event.fingerprint().as_str())
+        let current = saved.as_ref().is_some_and(|value| match document {
+            crate::changes::Document::Insights => event.matches_insights(value),
+            crate::changes::Document::Notes => value["tomlook_event_fingerprint"].as_str() == Some(event.fingerprint().as_str()),
         });
         let revision = saved.as_ref().map(crate::changes::revision).transpose()?;
         if args.revision.is_some() && args.revision != revision {

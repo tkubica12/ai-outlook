@@ -187,8 +187,17 @@ fn default_analysis_revision() -> String {
 pub(crate) const LOCAL_ONLY_FIELDS: [&str; 1] = ["bodyPreview"];
 
 pub(crate) fn fingerprint_for(event: &Event, analysis_revision: &str) -> String {
-    // Exclude preparation status: publishing a briefing must not schedule itself again.
+    digest_event(event.clone(), analysis_revision)
+}
+
+fn preparation_key(event: &Event, analysis_revision: &str) -> String {
     let mut input = event.clone();
+    input.normalize_for_insights();
+    digest_event(input, analysis_revision)
+}
+
+fn digest_event(mut input: Event, analysis_revision: &str) -> String {
+    // Exclude preparation status: publishing a briefing must not schedule itself again.
     input.briefing_status.clear();
     for field in LOCAL_ONLY_FIELDS {
         input.extra.remove(field);
@@ -366,7 +375,7 @@ impl Queue {
             let key = if !inputs_changed && let Some(job) = self.jobs.get(&event.id) {
                 job.fingerprint.clone()
             } else {
-                fingerprint_for(event, &self.analysis_revision)
+                preparation_key(event, &self.analysis_revision)
             };
             let day = if self.jobs.get(&event.id).is_some_and(|job| job.manual) {
                 event.start
@@ -392,6 +401,11 @@ impl Queue {
                 prepared_at: None,
                 review: None,
             });
+            if job.fingerprint != key && job.state == State::Completed
+                && job.fingerprint == fingerprint_for(event, &self.analysis_revision) {
+                // Upgrade an unchanged, completed job without spending another request.
+                job.fingerprint.clone_from(&key);
+            }
             if job.fingerprint != key {
                 let needs_retry = matches!(job.state, State::Failed | State::Interrupted);
                 *job = Job {
@@ -576,7 +590,7 @@ impl Queue {
         {
             return Err("This meeting is already being prepared.".into());
         }
-        let fingerprint = fingerprint_for(event, &self.analysis_revision);
+        let fingerprint = preparation_key(event, &self.analysis_revision);
         self.jobs.insert(
             event.id.clone(),
             Job {
@@ -921,6 +935,24 @@ mod tests {
             "tomlook_attendee_roles": {"riley@northstar.example": "required"}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn cosmetic_reordering_keeps_research_but_not_write_authority() {
+        let mut event = fingerprint_fixture();
+        event.attendees.push("Another person <test@example.org>".into());
+        let key = preparation_key(&event, PROFILE);
+        let approval = fingerprint(&event);
+        let saved = serde_json::json!({"tomlook_event_fingerprint": event.insight_fingerprint()});
+        event.attendees.reverse();
+        event.title = "  Pilot   review  ".into();
+        event.location.push(' ');
+        assert_eq!(preparation_key(&event, PROFILE), key);
+        assert!(event.matches_insights(&saved));
+        assert_ne!(fingerprint(&event), approval);
+        event.attendees.pop();
+        assert_ne!(preparation_key(&event, PROFILE), key);
+        assert!(!event.matches_insights(&saved));
     }
 
     #[test]

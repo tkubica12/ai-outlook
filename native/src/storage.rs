@@ -533,24 +533,7 @@ impl Store {
     }
 
     pub fn save_calendar_event(&mut self, event: &Event, account: &str) -> Result<Calendar> {
-        if self.calendar_owner()?.as_deref() != Some(account) {
-            return Err("Calendar account changed before local read-back storage".into());
-        }
-
-        event.validate()?;
-        let mut calendar = self.calendar()?;
-        calendar.events.retain(|previous| previous.id != event.id);
-        calendar.events.push(event.clone());
-        let calendar = Calendar::build(calendar.events, calendar.coverage, calendar.warnings)?;
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(|_| "Begin calendar read-back storage failed")?;
-        Self::write_calendar(&transaction, &calendar)?;
-        transaction
-            .commit()
-            .map_err(|_| "Commit calendar read-back storage failed")?;
-        Ok(calendar)
+        self.patch_calendar(None, account, std::slice::from_ref(event), &[])
     }
 
     pub fn calendar_approval(&self, id: &str) -> Result<crate::recommendations::Operation> {
@@ -574,21 +557,48 @@ impl Store {
     }
 
     pub fn remove_calendar_event(&mut self, id: &str, account: &str) -> Result<Calendar> {
+        self.patch_calendar(None, account, &[], &[id])
+    }
+
+    /// The storage worker already owns the latest snapshot. Stage a whole batch before
+    /// committing it; single-occurrence reads never grant or refresh date coverage.
+    pub fn patch_calendar(&mut self, current: Option<&Calendar>, account: &str, events: &[Event], removed: &[&str]) -> Result<Calendar> {
         if self.calendar_owner()?.as_deref() != Some(account) {
             return Err("Calendar account changed before local read-back storage".into());
         }
-        let mut calendar = self.calendar()?;
-        calendar.events.retain(|event| event.id != id);
-        let calendar = Calendar::build(calendar.events, calendar.coverage, calendar.warnings)?;
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(|_| "Begin calendar read-back storage failed")?;
-        Self::write_calendar(&transaction, &calendar)?;
-        transaction
-            .commit()
-            .map_err(|_| "Commit calendar read-back storage failed")?;
+        let ids: BTreeSet<_> = events.iter().map(|e| e.id.as_str()).chain(removed.iter().copied()).collect();
+        if ids.len() != events.len() + removed.len() {
+            return Err("Calendar patch contains duplicate event identities".into());
+        }
+        let (mut previous, coverage, warnings) = match current {
+            Some(snapshot) => (snapshot.events.clone(), snapshot.coverage.clone(), snapshot.warnings.clone()),
+            None => {
+                let (events, days) = self.calendar_data()?;
+                (events, days, Vec::new())
+            }
+        };
+        previous.retain(|event| !ids.contains(event.id.as_str()));
+        previous.extend_from_slice(events);
+        let calendar = Calendar::build(previous, coverage, warnings)?;
+        let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
+        Self::write_event_rows(&transaction, events.iter(), removed)?;
+        transaction.commit().map_err(|e| e.to_string())?;
         Ok(calendar)
+    }
+
+    fn write_event_rows<'a>(transaction: &Transaction<'_>, events: impl Iterator<Item=&'a Event>, removed: &[&str]) -> Result<()> {
+        let mut delete = transaction.prepare("DELETE FROM calendar WHERE id=?1").map_err(|e| e.to_string())?;
+        for id in removed {
+            delete.execute([id]).map_err(|e| e.to_string())?;
+        }
+        let mut save = transaction.prepare("INSERT INTO calendar VALUES(?1,?2)
+            ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload != excluded.payload")
+            .map_err(|e| e.to_string())?;
+        for event in events {
+            let json = serde_json::to_string(event).map_err(|e| e.to_string())?;
+            save.execute(params![event.id, json]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn open(root: &Path) -> Result<Self> {
@@ -629,6 +639,9 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS followup_drafts(
                    account TEXT NOT NULL,meeting_key TEXT NOT NULL,updated_at TEXT NOT NULL,
                    payload TEXT NOT NULL,PRIMARY KEY(account,meeting_key));
+                 CREATE TABLE IF NOT EXISTS ask_drafts(
+                   account TEXT NOT NULL,context TEXT NOT NULL,question TEXT NOT NULL,
+                   PRIMARY KEY(account,context));
                  CREATE TABLE IF NOT EXISTS weekly_summaries(
                    account TEXT NOT NULL,week TEXT NOT NULL,updated_at TEXT NOT NULL,
                    payload TEXT NOT NULL,PRIMARY KEY(account,week));
@@ -959,6 +972,11 @@ impl Store {
     }
 
     pub fn calendar(&self) -> Result<Calendar> {
+        let (events, coverage) = self.calendar_data()?;
+        Calendar::build(events, coverage, Vec::new())
+    }
+
+    fn calendar_data(&self) -> Result<(Vec<Event>, BTreeSet<NaiveDate>)> {
         let mut statement = self
             .connection
             .prepare("SELECT payload FROM calendar")
@@ -988,7 +1006,7 @@ impl Store {
                     .map_err(|e| e.to_string())?,
             );
         }
-        Calendar::build(events, coverage, Vec::new())
+        Ok((events, coverage))
     }
 
     pub fn save_calendar(&mut self, calendar: &Calendar) -> Result<()> {
@@ -1016,12 +1034,14 @@ impl Store {
     }
 
     pub fn save_workiq_calendar(&mut self, next: &Calendar, account: &str) -> Result<Calendar> {
+        let (events, coverage) = self.calendar_data()?;
+        let current = Calendar::build(events, coverage, Vec::new())?;
+        self.merge_workiq_calendar(&current, next, account)
+    }
+
+    pub(crate) fn merge_workiq_calendar(&mut self, current: &Calendar, next: &Calendar, account: &str) -> Result<Calendar> {
         let owner = self.calendar_owner()?;
-        let current = if owner.as_deref() == Some(account) {
-            self.calendar()?
-        } else {
-            Calendar::default()
-        };
+        let same_owner = owner.as_deref() == Some(account);
         let (Some(first), Some(last)) = (next.coverage.first(), next.coverage.last()) else {
             return Err("WorkIQ calendar snapshot has no verified coverage".into());
         };
@@ -1037,19 +1057,22 @@ impl Store {
             .iter()
             .map(|event| event.id.as_str())
             .collect::<BTreeSet<_>>();
-        let events = current
-            .events
-            .into_iter()
-            .filter(|event| {
-                let start = event.start.with_timezone(&chrono::Local).date_naive();
-                let end = (event.end - chrono::Duration::milliseconds(1))
-                    .with_timezone(&chrono::Local)
-                    .date_naive();
-                (end < *first || start > *last) && !ids.contains(event.id.as_str())
-            })
-            .chain(next.events.iter().cloned())
-            .collect();
-        let coverage = current.coverage.union(&next.coverage).copied().collect();
+        let mut removed = Vec::new();
+        let mut events = Vec::new();
+        let mut coverage = next.coverage.clone();
+        if same_owner {
+            coverage.extend(&current.coverage);
+            for event in &current.events {
+                if ids.contains(event.id.as_str()) { continue; }
+                let (start, end) = event.calendar_dates();
+                if end < *first || start > *last {
+                    events.push(event.clone());
+                } else {
+                    removed.push(event.id.as_str());
+                }
+            }
+        }
+        events.extend_from_slice(&next.events);
         let calendar = Calendar::build(events, coverage, Vec::new())?;
         let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
         if let Some(owner) = owner.as_deref().filter(|owner| *owner != account) {
@@ -1058,14 +1081,15 @@ impl Store {
                  WHERE json_valid(payload) AND json_extract(payload,'$.tomlook_account') IS NULL",
                 [owner]).map_err(|_| "Bind existing Insights to their calendar account failed")?;
         }
-        Self::write_calendar(&transaction, &calendar)?;
-        if owner.as_deref() != Some(account) {
+        if !same_owner {
             transaction
-                .execute("DELETE FROM calendar_sync", [])
+                .execute_batch("DELETE FROM calendar; DELETE FROM coverage; DELETE FROM calendar_sync;")
                 .map_err(|e| e.to_string())?;
         }
+        Self::write_event_rows(&transaction, next.events.iter(), &removed)?;
         let refreshed = chrono::Utc::now().to_rfc3339();
         for day in &next.coverage {
+            transaction.execute("INSERT OR IGNORE INTO coverage VALUES(?1)", [day.to_string()]).map_err(|e| e.to_string())?;
             transaction.execute(
                 "INSERT INTO calendar_sync VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET refreshed_at=excluded.refreshed_at",
                 params![day.to_string(), refreshed],
@@ -1107,15 +1131,7 @@ impl Store {
         transaction
             .execute_batch("DELETE FROM calendar; DELETE FROM coverage;")
             .map_err(|e| e.to_string())?;
-        for event in &calendar.events {
-            let json = serde_json::to_string(event).map_err(|e| e.to_string())?;
-            transaction
-                .execute(
-                    "INSERT INTO calendar VALUES(?1,?2)",
-                    params![event.id, json],
-                )
-                .map_err(|e| e.to_string())?;
-        }
+        Self::write_event_rows(transaction, calendar.events.iter(), &[])?;
         for day in &calendar.coverage {
             transaction
                 .execute("INSERT INTO coverage VALUES(?1)", [day.to_string()])
@@ -1829,6 +1845,36 @@ impl Store {
             drafts.insert(key, saved);
         }
         Ok(drafts)
+    }
+
+    pub fn ask_drafts(&self, account: &str) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT context,question FROM ask_drafts WHERE account=?1 LIMIT 33"
+        ).map_err(|e| e.to_string())?;
+        let entries = statement.query_map([account], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
+        Self::validate_questions(account, &entries)?;
+        Ok(entries)
+    }
+
+    fn validate_questions(account: &str, entries: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        if account.is_empty() || entries.len() > 32
+            || entries.iter().any(|(key, text)| key.len() > 4096 || text.is_empty() || text.chars().count() > 8000)
+        {
+            return Err("Invalid Ask drafts or local draft limit exceeded".into());
+        }
+        Ok(())
+    }
+
+    pub fn save_ask_drafts(&mut self, account: &str, entries: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        Self::validate_questions(account, entries)?;
+        let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
+        transaction.execute("DELETE FROM ask_drafts WHERE account=?1", [account]).map_err(|e| e.to_string())?;
+        for (context, question) in entries {
+            transaction.execute("INSERT INTO ask_drafts VALUES(?1,?2,?3)", params![account, context, question])
+                .map_err(|e| e.to_string())?;
+        }
+        transaction.commit().map_err(|e| e.to_string())
     }
 
     /// Saves the latest follow-up e-mail of a meeting occurrence; the oldest drafts beyond the

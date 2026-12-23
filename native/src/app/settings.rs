@@ -71,6 +71,8 @@ pub(super) enum PreferencesSection {
     Prompts,
     Msx,
     Updates,
+    History,
+    Diagnostics,
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -97,6 +99,8 @@ impl Tomlook {
                             (PreferencesSection::Prompts, "AI prompts"),
                             (PreferencesSection::Msx, "MSX"),
                             (PreferencesSection::Updates, "Updates"),
+                            (PreferencesSection::History, "Change history"),
+                            (PreferencesSection::Diagnostics, "Diagnostics"),
                         ] {
                             if ui.add_sized([ui.available_width(), 36.0],
                                 egui::Button::new(language.text(label))
@@ -169,11 +173,92 @@ impl Tomlook {
                             PreferencesSection::Notifications => self.notification_preferences(ui),
                             PreferencesSection::Msx => self.msx_preferences(ui),
                             PreferencesSection::Updates => self.update_preferences(ui),
+                            PreferencesSection::History => self.change_history(ui),
+                            PreferencesSection::Diagnostics => self.diagnostics(ui),
                         }
                     });
                 });
             });
-        self.preferences_open = open;
+        self.preferences_open &= open;
+    }
+
+    fn diagnostics(&self, ui: &mut egui::Ui) {
+        let language = self.preferences.language;
+        let timings = &self.activity.timings;
+        ui.heading(language.text("Diagnostics"));
+        ui.weak(language.text("Latest samples since launch. Times include waiting for the worker."));
+        ui.add_space(8.0);
+        egui::Grid::new("timings").spacing([24.0, 8.0]).show(ui, |ui| {
+            for (name, sample) in [
+                ("Calendar sync", timings.sync),
+                ("Visible calendar read (WorkIQ)", timings.visible_read),
+                ("Save calendar snapshot", timings.storage),
+                ("Insights queue wait", timings.queue_wait),
+                ("Insights request (AI)", timings.preparation),
+            ] {
+                ui.label(language.text(name));
+                if let Some(duration) = sample {
+                    ui.monospace(format!("{} ms", duration.as_millis()));
+                } else {
+                    ui.weak(language.text("No sample yet"));
+                }
+                ui.end_row();
+            }
+        });
+        ui.separator();
+        ui.label(format!("{}: {}/{}", language.text("Calendar sync"), self.activity.sync.fresh, self.activity.sync.total));
+        ui.label(format!("{}: {}   ·   {}: {}   ·   {}: {}", language.text("Waiting"), self.activity.queued,
+            language.text("Later"), self.activity.deferred, language.text("Researching"), self.activity.queue.flights.len()));
+        ui.strong(language.text("Latest errors"));
+        let mut seen = BTreeSet::new();
+        for message in [self.error.as_ref(), self.ai_error.as_ref(), self.activity.sync.error.as_ref(),
+            self.activity.error.as_ref(), timings.last_error.as_ref()].into_iter().flatten() {
+            if seen.insert(message) { ui.label(language.text(message)); }
+        }
+        if seen.is_empty() { ui.weak(language.text("No messages.")); }
+    }
+
+    fn change_history(&mut self, ui: &mut egui::Ui) {
+        use tomlook::recommendations::{Change, State};
+        let language = self.preferences.language;
+        ui.heading(language.text("Change history"));
+        ui.weak(language.text("Only verified, unchanged meetings can be restored. Undo always needs a new confirmation."));
+        let Some(account) = self.calendar_owner.clone() else {
+            ui.label(language.text("Connect WorkIQ before confirming a calendar change"));
+            return;
+        };
+        let inbox = self.activity.recommendations.clone();
+        let mut records = inbox.values().filter(|r| r.account == account && r.state == State::Applied).collect::<Vec<_>>();
+        records.sort_by_key(|r| std::cmp::Reverse(r.undo.as_ref().map_or(r.created_at, |u| u.verified_at)));
+        if records.is_empty() { ui.weak(language.text("No messages.")); }
+        for record in records {
+            ui.separator();
+            ui.push_id(&record.id, |ui| {
+                ui.strong(&record.event_title);
+                let label = match &record.manual_change {
+                    Some(Change::Reschedule {start, end}) => format!("{}: {}", language.text("New time"), meeting::time_range(start, end)),
+                    Some(Change::Text(edit)) => edit.title.clone().unwrap_or_else(|| language.text("Edit meeting text").into_owned()),
+                    Some(Change::Category(category)) => format!("{}: {}", language.text("Change category"), category),
+                    Some(Change::ClearCategory) => language.text("Remove category").into_owned(),
+                    Some(Change::Respond {response, ..}) => language.text(response.label()).into_owned(),
+                    Some(Change::Follow(enabled)) => language.text(if *enabled { "Follow" } else { "Stop following" }).into_owned(),
+                    Some(Change::Delete) => language.text("Delete event").into_owned(),
+                    Some(Change::Document(edit)) => language.text(edit.document.label()).into_owned(),
+                    Some(Change::Buffer {..}) => language.text("Add travel buffer").into_owned(),
+                    None => language.text(record.suggestion.kind.label()).into_owned(),
+                };
+                let at = record.undo.as_ref().map_or(record.created_at, |u| u.verified_at);
+                ui.label(format!("{} · {label}", at.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
+                if record.undo.is_some() {
+                    let ready = !self.preview && self.workiq_ready && self.ai.is_some()
+                        && record.undo_target(&account, &self.calendar).is_some();
+                    if ui.add_enabled(ready, egui::Button::new(language.text("Undo")))
+                        .on_disabled_hover_text(language.text("Connect WorkIQ and check that the meeting has not changed.")).clicked() {
+                        self.preview_undo(record);
+                    }
+                }
+            });
+        }
     }
 
     /// Language buttons of Settings > Display, also offered by the first-run welcome.
@@ -537,13 +622,22 @@ impl Tomlook {
                 ui.spinner();
             }
         });
-        match status.checked_at.or(self.preferences.update_checked_at) {
+        let successful = status.checked_at.or(self.preferences.update_checked_at);
+        match successful {
             Some(checked) => ui.weak(language.text(&format!(
-                "Last checked: {}",
+                "Last successful check: {}",
                 checked.with_timezone(&Local).format("%d.%m.%Y %H:%M")
             ))),
-            None => ui.weak(language.text("Not checked yet.")),
+            None => ui.weak(language.text("No successful check yet.")),
         };
+        if let Some(attempt) = status.attempted_at
+            && successful.is_none_or(|checked| attempt > checked)
+        {
+            ui.weak(language.text(&format!(
+                "Last attempt: {}",
+                attempt.with_timezone(&Local).format("%d.%m.%Y %H:%M")
+            )));
+        }
         ui.add_space(12.0);
         match &status.activity {
             Some(Activity::Checking) => {
@@ -610,7 +704,8 @@ impl Tomlook {
             ui.colored_label(ui.visuals().error_fg_color, language.text(error));
         }
         ui.add_space(20.0);
-        ui.weak(language.text("Tomlook makes at most one unauthenticated request per day to the GitHub Releases API. No account, calendar or usage data is sent."));
+        ui.weak(language.text("Tomlook downloads the update manifest and its signature directly from GitHub Releases without signing in. No account, calendar or usage data is sent."));
+        ui.weak(language.text("Automatic checks run daily. Temporary failures are retried after one hour."));
         ui.weak(language.text("An update is installed only with a valid Tomlook release signature and matching SHA-256 hashes."));
     }
 

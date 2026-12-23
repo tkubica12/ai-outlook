@@ -91,6 +91,11 @@ pub enum Command {
         account: String,
         change: crate::recommendations::Change,
     },
+    ConfirmUndo {
+        id: String,
+        account: String,
+        change: crate::recommendations::Change,
+    },
     ConfirmInvitationActions {
         account: String,
         events: Vec<calendar::Event>,
@@ -112,6 +117,7 @@ pub enum Command {
     },
     Reload,
     WorkiqCalendar {
+        started: std::time::Instant,
         calendar: Arc<Calendar>,
         account: String,
     },
@@ -136,6 +142,7 @@ pub enum Command {
     ConnectorRevision(String),
     Task(TaskCommand),
     SaveFollowUp(Box<crate::followup::Saved>),
+    SaveAskDrafts { account: String, drafts: std::collections::BTreeMap<String, String> },
     DiscardFollowUp {
         account: String,
         key: String,
@@ -401,6 +408,16 @@ impl ActivityIndex {
     }
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Timings {
+    pub sync: Option<Duration>,
+    pub visible_read: Option<Duration>,
+    pub storage: Option<Duration>,
+    pub preparation: Option<Duration>,
+    pub queue_wait: Option<Duration>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct Activity {
     pub revision: u64,
@@ -412,6 +429,8 @@ pub struct Activity {
     pub queued: usize,
     pub deferred: usize,
     pub sync: crate::calendar_sync::Progress,
+    pub freshness: Arc<crate::calendar_sync::Freshness>,
+    pub timings: Timings,
     pub recommendations:
         Arc<std::collections::BTreeMap<String, crate::recommendations::Recommendation>>,
     pub recommendation_view: Arc<Vec<crate::recommendations::InboxEntry>>,
@@ -423,6 +442,7 @@ pub struct Activity {
     pub task_account: Option<String>,
     pub tasks: Arc<Vec<crate::tasks::Task>>,
     pub followups: Arc<std::collections::BTreeMap<String, crate::followup::Saved>>,
+    pub ask_drafts: Arc<std::collections::BTreeMap<String, String>>,
     /// Saved AI summaries of weekly reviews by Monday.
     pub weekly_summaries: Arc<std::collections::BTreeMap<chrono::NaiveDate, crate::weekly::Saved>>,
     /// Scheduling proposals of `task_account` by ID.
@@ -858,7 +878,15 @@ fn manual_calendar_operation(
         && matches!(record.state, crate::recommendations::State::Dispatching | crate::recommendations::State::Review)) {
         return Err("Review the previous calendar operation before confirming another change".into());
     }
-    let recommendation = crate::recommendations::Recommendation::from_manual(&event, account, change.clone(), now)?;
+    let mut recommendation = crate::recommendations::Recommendation::from_manual(&event, account, change.clone(), now)?;
+    if inbox.get(&recommendation.id).is_some_and(|old| old.state == crate::recommendations::State::Applied)
+        && inbox.values().any(|r| r.event_id == event.id && r.account == account
+            && r.undo.as_ref().is_some_and(|undo| undo.after == recommendation.fingerprint))
+    {
+        // Returning to an earlier event state is not permission to reuse a consumed approval.
+        use sha2::{Digest, Sha256};
+        recommendation.id = format!("{:x}", Sha256::digest(format!("{}:{}", recommendation.id, now.to_rfc3339())));
+    }
     let id = recommendation.id.clone();
     if inbox.get(&id).is_some_and(|record| !matches!(record.state,
         crate::recommendations::State::Pending | crate::recommendations::State::NotSent)) {
@@ -1383,6 +1411,7 @@ impl Worker {
                 let mut recaps_revision = 0_u64;
                 let mut published_recaps_revision = u64::MAX;
                 let mut task_account: Option<String> = None;
+                let mut ask_drafts = Arc::new(std::collections::BTreeMap::new());
                 let mut task_views: TaskViews = Default::default();
                 let mut customer_book: Arc<crate::customers::Book> = Default::default();
                 let mut invitation_queue = invitations::Queue::default();
@@ -1437,6 +1466,10 @@ impl Worker {
                     }).collect();
                 sync_days.retain(|day, _| !missing_types.contains(day));
                 let mut sync_flight: Option<(u64, crate::workiq::connection::Range, std::time::Instant)> = None;
+                let mut last_edit = None;
+                let mut timings = Timings::default();
+                let mut preparation_started = std::collections::BTreeMap::<u64, std::time::Instant>::new();
+                let mut queued_since = std::collections::BTreeMap::<String, std::time::Instant>::new();
                 let mut sync_sequence = 0_u64;
                 let mut sync_retry_after = std::time::Instant::now();
                 let mut sync_failures = 0_u32;
@@ -1472,6 +1505,14 @@ impl Worker {
                     } else { current_owner.clone() };
                     if owner_of_tasks != task_account {
                         task_account = owner_of_tasks;
+                        timings = Timings::default();
+                        ask_drafts = match task_account.as_deref().map(|owner| store.ask_drafts(owner)).transpose() {
+                            Ok(drafts) => Arc::new(drafts.unwrap_or_default()),
+                            Err(error) => {
+                                notify(Notice::Error(error));
+                                Arc::default()
+                            }
+                        };
                         task_views = match task_account.as_deref()
                             .map(|account| load_tasks(&store, account, &calendar, &recaps, preferences.language, options.demo.is_some()))
                             .transpose() {
@@ -1574,6 +1615,10 @@ impl Worker {
                         deadline = std::time::Instant::now() + Duration::from_secs(60);
                         if inputs_changed { queue.reconcile(&calendar, now) } else { queue.refresh(&calendar, now) }
                     } else { Vec::new() };
+                    queued_since.retain(|id, _| queue.jobs.get(id).is_some_and(|job| job.state == State::Queued));
+                    for job in queue.jobs.values().filter(|job| job.state == State::Queued) {
+                        queued_since.entry(job.event_id.clone()).or_insert_with(std::time::Instant::now);
+                    }
                     if !exiting && (preferences.paused || !preferences.prepare_enabled)
                         && let Some(Sdk { commands, .. }) = &sdk {
                             if let Some((id, _, false)) = &recap_flight {
@@ -1596,6 +1641,9 @@ impl Worker {
                         || results.try_recv().ok(),
                     );
                     for prepared in outcomes {
+                        if let Some(started) = preparation_started.remove(&prepared.id) {
+                            timings.preparation = Some(started.elapsed());
+                        }
                         match prepared.result {
                             ai::PreparationResult::QuotaDeferred(day) => {
                                 queue.budget_exhausted_day = Some(day);
@@ -1627,7 +1675,7 @@ impl Worker {
                                             let mut payload = payload;
                                             store.retain_insight_edits(&flight.event_id, &mut payload)?;
                                             if let Some(event) = calendar.events.iter().find(|event| event.id == flight.event_id) {
-                                                payload["tomlook_event_fingerprint"] = event.fingerprint().into();
+                                                payload["tomlook_event_fingerprint"] = event.insight_fingerprint().into();
                                                 if !flight.translation_only {
                                                     // A current flight's analysis revision binds this preparation prompt.
                                                     payload[crate::feedback::PROMPT_FIELD] = crate::feedback::prompt_hash(&preferences.prompts.preparation).into();
@@ -1757,6 +1805,7 @@ impl Worker {
                         store.save_recaps(&recaps)?;
                         recaps_revision += 1;
                     }
+                    let before_writes = calendar.clone();
                     while let Ok(result) = creation_results.try_recv() {
                         if let Some(record) = event_creations.get_mut(&result.id)
                             && record.state == crate::event_creation::State::Creating {
@@ -1772,10 +1821,8 @@ impl Worker {
                                     proposals_revision += 1;
                                 }
                             }
-                            if store.calendar_owner()?.as_deref() == Some(record.account.as_str()) {
-                                for event in result.events {
-                                    calendar = Arc::new(store.save_calendar_event(&event, &record.account)?);
-                                }
+                            if !result.events.is_empty() && store.calendar_owner()?.as_deref() == Some(record.account.as_str()) {
+                                calendar = Arc::new(store.patch_calendar(Some(&calendar), &record.account, &result.events, &[])?);
                                 dirty = true;
                                 notify(Notice::Loaded { calendar: calendar.clone(), preferences: Box::new(preferences.clone()), calendar_owner: Some(record.account.clone()) });
                             }
@@ -1807,10 +1854,9 @@ impl Worker {
                             let released = result.outcomes.iter()
                                 .filter(|outcome| outcome.state == crate::scheduling::BlockerState::Released)
                                 .collect::<Vec<_>>();
-                            for outcome in &released {
-                                calendar = Arc::new(store.remove_calendar_event(&outcome.event_id, &account)?);
-                            }
                             if !released.is_empty() {
+                                let ids = released.iter().map(|outcome| outcome.event_id.as_str()).collect::<Vec<_>>();
+                                calendar = Arc::new(store.patch_calendar(Some(&calendar), &account, &[], &ids)?);
                                 dirty = true;
                                 notify(Notice::Loaded { calendar: calendar.clone(), preferences: Box::new(preferences.clone()), calendar_owner: Some(account.clone()) });
                             }
@@ -1830,10 +1876,12 @@ impl Worker {
                             && recommendation.state == crate::recommendations::State::Dispatching {
                             match result.outcome {
                                 crate::workiq::connection::calendar_write::Outcome::Applied(event) => {
+                                    let approval = store.calendar_approval(&result.id)?;
+                                    recommendation.undo = crate::recommendations::Undo::verified(&approval, &event, now);
                                     recommendation.state = crate::recommendations::State::Applied;
                                     recommendation.message = "Calendar change verified by read-back".into();
                                     if store.calendar_owner()?.as_deref() == Some(recommendation.account.as_str()) {
-                                        calendar = Arc::new(store.save_calendar_event(&event, &recommendation.account)?);
+                                        calendar = Arc::new(store.patch_calendar(Some(&calendar), &recommendation.account, std::slice::from_ref(event.as_ref()), &[])?);
                                         if let Err(error) = invitation_queue.verified(&store, &event) { notify(Notice::Error(error)); }
                                         dirty = true;
                                         notify(Notice::Loaded { calendar: calendar.clone(), preferences: Box::new(preferences.clone()), calendar_owner: Some(recommendation.account.clone()) });
@@ -1849,7 +1897,7 @@ impl Worker {
                                         proposals_revision += 1;
                                     }
                                     if store.calendar_owner()?.as_deref() == Some(recommendation.account.as_str()) {
-                                        calendar = Arc::new(store.remove_calendar_event(&id, &recommendation.account)?);
+                                        calendar = Arc::new(store.patch_calendar(Some(&calendar), &recommendation.account, &[], &[&id])?);
                                         if let Err(error) = invitation_queue.removed(&store, &id) { notify(Notice::Error(error)); }
                                         dirty = true;
                                         notify(Notice::Loaded { calendar: calendar.clone(), preferences: Box::new(preferences.clone()), calendar_owner: Some(recommendation.account.clone()) });
@@ -1866,7 +1914,7 @@ impl Worker {
                                     recommendation.state = crate::recommendations::State::Expired;
                                     recommendation.message = crate::workiq::connection::calendar_write::MEETING_CHANGED.into();
                                     if store.calendar_owner()?.as_deref() == Some(recommendation.account.as_str()) {
-                                        calendar = Arc::new(store.save_calendar_event(&event, &recommendation.account)?);
+                                        calendar = Arc::new(store.patch_calendar(Some(&calendar), &recommendation.account, std::slice::from_ref(event.as_ref()), &[])?);
                                         if let Err(error) = invitation_queue.verified(&store, &event) { notify(Notice::Error(error)); }
                                         dirty = true;
                                         notify(Notice::Loaded { calendar: calendar.clone(), preferences: Box::new(preferences.clone()), calendar_owner: Some(recommendation.account.clone()) });
@@ -1877,9 +1925,22 @@ impl Worker {
                                     recommendation.message = message;
                                 }
                             }
+                            if recommendation.state == crate::recommendations::State::Applied {
+                                let account = recommendation.account.clone();
+                                let event_id = recommendation.event_id.clone();
+                                for prior in inbox.values_mut().filter(|r| r.id != result.id && r.event_id == event_id && r.account == account) {
+                                    prior.undo = None;
+                                }
+                            }
                             inbox_revision += 1;
                             store.save_recommendations(&inbox)?;
                         }
+                    }
+                    // A multi-part calendar read can straddle a verified write. Its result
+                    // must not roll back the read-back or advance any freshness stamp.
+                    if !Arc::ptr_eq(&before_writes, &calendar) {
+                        last_edit = Some(std::time::Instant::now());
+                        if sync_flight.take().is_some() { deadline = std::time::Instant::now(); }
                     }
                     if sdk_terminated && inbox.values().any(|recommendation| recommendation.state == crate::recommendations::State::Dispatching) {
                         for recommendation in inbox.values_mut().filter(|recommendation| recommendation.state == crate::recommendations::State::Dispatching) {
@@ -1955,6 +2016,7 @@ impl Worker {
                         && let Some(Sdk { commands, .. }) = &sdk
                             && let Some((id, flight)) = queue.dispatch_for(automatic) {
                                 last_was_recap = false;
+                                timings.queue_wait = queued_since.remove(&flight.event_id).map(|t| t.elapsed());
                                 match store.save_queue(&queue) {
                                     Ok(()) => {
                                         if let Some(event) = calendar.events.iter().find(|event| event.id == flight.event_id) {
@@ -1963,7 +2025,7 @@ impl Worker {
                                                     .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
                                                     .transpose().map_err(|_| "Saved Insights are invalid during language backfill")?
                                                     .filter(|value| value.get("cs").is_none() &&
-                                                        (value["tomlook_event_fingerprint"].as_str() == Some(event.fingerprint().as_str()) ||
+                                                        (event.matches_insights(value) ||
                                                          value["tomlook_fingerprint"].as_str() == Some(crate::scheduler::fingerprint_for(event, &legacy_revision).as_str())))
                                             };
                                             if previous.is_some() {
@@ -1997,6 +2059,7 @@ impl Worker {
                                                     event
                                                 }, foreground: flight.foreground, account: store.calendar_owner()?, connector_revision: Some(connector_revision.clone()), previous, customer, reply: result_sender.clone(), wake: wake.clone(),
                                             }))).is_err() { queue.defer(id, "SDK admission channel is unavailable; request was not sent".into()); failure = Some("SDK admission channel is unavailable".into()); }
+                                            else { preparation_started.insert(id, std::time::Instant::now()); }
                                         } else { queue.finish(id, Err("Meeting disappeared before dispatch".into())); }
                                     }
                                     Err(error) => { queue.defer(id, error.clone()); failure = Some(error); }
@@ -2013,6 +2076,10 @@ impl Worker {
                     } else { crate::calendar_sync::Progress::default() };
                     sync.fetching = sync_flight.is_some();
                     sync.error = sync_error.clone();
+                    preparation_started.retain(|id, _| queue.flights.contains_key(id));
+                    if let Some(error) = sync_error.as_ref().or(failure.as_ref()) {
+                        timings.last_error = Some(error.clone());
+                    }
                     let previous = state.lock().map_err(|_| "Preparation state is unavailable")?.clone();
                     let queue_changed = previous.queue != queue;
                     let view_changed = inbox_revision != published_inbox_revision
@@ -2024,7 +2091,7 @@ impl Worker {
                         published_owner = owner;
                         published_minute = Some(now.timestamp() / 60);
                     }
-                    if view_changed || queue_changed || previous.identity != identity || previous.enabled != preferences.prepare_enabled || previous.paused != preferences.paused || previous.error != failure || previous.sync != sync || inbox_revision != published_inbox_revision || recaps_revision != published_recaps_revision || tasks_revision != published_tasks_revision || proposals_revision != published_proposals_revision || invitation_queue.revision != published_invitation_revision {
+                    if view_changed || queue_changed || previous.timings != timings || previous.freshness.as_ref() != &sync_days || previous.identity != identity || previous.enabled != preferences.prepare_enabled || previous.paused != preferences.paused || previous.error != failure || previous.sync != sync || inbox_revision != published_inbox_revision || recaps_revision != published_recaps_revision || tasks_revision != published_tasks_revision || proposals_revision != published_proposals_revision || invitation_queue.revision != published_invitation_revision {
                         if inbox_revision != published_inbox_revision { store.save_recommendations(&inbox)?; }
                         let index = if queue_changed {
                             Arc::new(ActivityIndex::new(&queue))
@@ -2043,7 +2110,8 @@ impl Worker {
                                 invitation_queue.teams.progress.clone(), chrono::Utc::now()))
                         } else { previous.invitations.clone() };
                         let next = Activity { revision, queue: queue.clone(), index, enabled: preferences.prepare_enabled, paused: preferences.paused, error: failure.clone(), sync, recommendations: Arc::new(inbox.clone()), recommendation_view: recommendation_view.clone(), identity: identity.clone(), event_creations: Arc::new(event_creations.clone()), recaps: recap_snapshot,
-                            task_account: task_account.clone(), tasks: task_views.0.clone(), followups: task_views.1.clone(), weekly_summaries: task_views.2.clone(),
+                            timings: timings.clone(), freshness: if previous.freshness.as_ref() == &sync_days { previous.freshness.clone() } else { Arc::new(sync_days.clone()) },
+                            task_account: task_account.clone(), tasks: task_views.0.clone(), followups: task_views.1.clone(), ask_drafts: ask_drafts.clone(), weekly_summaries: task_views.2.clone(),
                             proposals: proposal_snapshot, blockers: blocker_snapshot, customers: customer_book.clone(), invitations: invitation_snapshot,
                             queued: queue.jobs.values().filter(|job| job.state == crate::scheduler::State::Queued).count(),
                             deferred: queue.jobs.values().filter(|job| job.state == crate::scheduler::State::Deferred).count() };
@@ -2102,7 +2170,7 @@ impl Worker {
                         }
                     };
                     let recommendation_command = matches!(&command, Command::ProposeChange { .. } | Command::CreateEvents { .. } | Command::DismissEventCreation { .. } | Command::ConfirmRecommendation { .. } | Command::ConfirmMeetingAction { .. } | Command::ConfirmInvitationActions { .. } | Command::RecheckCalendarResult(_) | Command::DismissRecommendation(_) | Command::ReviewRecommendations { .. }
-                        | Command::HoldTimes { .. } | Command::ProposeChat { .. } | Command::ReleaseBlockers { .. } | Command::ScheduleProposal { .. });
+                        | Command::ConfirmUndo { .. } | Command::HoldTimes { .. } | Command::ProposeChat { .. } | Command::ReleaseBlockers { .. } | Command::ScheduleProposal { .. });
                     let result = match command {
                         Command::Invitation(command) => {
                             let connected = sdk.as_ref().is_some_and(|sdk|
@@ -2384,6 +2452,22 @@ impl Worker {
                             recheck_calendar_result(&id, &mut store, &mut inbox, &mut inbox_revision,
                                 sdk, &calendar_result_sender, &wake)
                         })(),
+                        Command::ConfirmUndo { id, account, change } => (|| {
+                            if exiting || options.demo.is_some() || store.calendar_owner()?.as_deref() != Some(&account) {
+                                return Err("Calendar account changed before confirmation".into());
+                            }
+                            let target = inbox.get(&id).and_then(|r| r.undo_target(&account, &calendar))
+                                .ok_or("Meeting or account changed; close this dialog and review the current meeting.")?;
+                            let original = store.calendar_approval(&id)?;
+                            original.validate(&account)?;
+                            if !crate::recommendations::Undo::verified(&original, target, now).is_some_and(|undo| undo.change == change) {
+                                return Err("The proposed interval or action changed; review the current recommendation before confirming".into());
+                            }
+                            let sdk = sdk.as_ref().filter(|s| s.workiq_ready.load(Ordering::Acquire) && !s.terminated.load(Ordering::Acquire))
+                                .ok_or("Connect WorkIQ before confirming a calendar change")?;
+                            let operation = manual_calendar_operation(&mut store, &mut inbox, target.clone(), &account, change, now)?;
+                            dispatch_calendar_change(&mut store, &mut inbox, &mut inbox_revision, sdk, operation, &calendar_result_sender, &wake)
+                        })(),
                         Command::ConfirmMeetingAction { event, account, change } => (|| {
                             if exiting { return Err("Tomlook is stopping; no calendar write was submitted".into()); }
                             if options.demo.is_some() { return Err("Preview never changes a live calendar".into()); }
@@ -2415,13 +2499,12 @@ impl Worker {
                                 && !sdk.terminated.load(Ordering::Acquire))
                                 .ok_or("Connect WorkIQ before confirming a calendar change")?;
                             invitation_queue.bulk_events(&account, &events, action, &calendar, &sync_days)?;
+                            calendar = Arc::new(store.patch_calendar(Some(&calendar), &account, &events, &[])?);
+                            dirty = true;
                             let mut failures = Vec::new();
                             let mut operations = Vec::new();
                             for event in events {
-                                let outcome = store.save_calendar_event(&event, &account).and_then(|next| {
-                                    calendar = Arc::new(next);
-                                    dirty = true;
-                                    let operation = manual_calendar_operation(&mut store, &mut inbox, event.clone(), &account, action.change(), now)?;
+                                let outcome = manual_calendar_operation(&mut store, &mut inbox, event.clone(), &account, action.change(), now).and_then(|operation| {
                                     operations.push(approve_calendar_change(&mut store, &mut inbox, &mut inbox_revision, operation)?);
                                     Ok(())
                                 });
@@ -2601,12 +2684,24 @@ impl Worker {
                             }),
                             Err(error) => Err(error),
                         },
-                        Command::WorkiqCalendar { calendar: next, account } => {
+                        Command::WorkiqCalendar { started, calendar: next, account } => {
+                            timings.visible_read = Some(started.elapsed());
                             if options.demo.is_some() {
                                 Err("Synthetic preview cannot save live WorkIQ data".into())
+                            } else if last_edit.is_some_and(|edit| started <= edit) {
+                                (|| {
+                                    let range = crate::workiq::connection::Range::new(
+                                        *next.coverage.first().ok_or("Missing visible calendar range")?,
+                                        *next.coverage.last().ok_or("Missing visible calendar range")?)?;
+                                    sdk.as_ref().ok_or("Calendar refresh is unavailable")?.commands
+                                        .try_send(ai::Command::RefreshWorkiq(range))
+                                        .map_err(|_| "Older calendar read discarded; refresh the calendar again".to_owned())
+                                })()
                             } else {
-                                match store.save_workiq_calendar(&next, &account) {
+                                let saving = std::time::Instant::now();
+                                match store.merge_workiq_calendar(&calendar, &next, &account) {
                                     Ok(saved) => {
+                                        timings.storage = Some(saving.elapsed());
                                         calendar = Arc::new(saved);
                                         sync_days = store.calendar_sync_days()?;
                                         dirty = true;
@@ -2638,13 +2733,17 @@ impl Worker {
                             Ok(())
                         })(),
                         Command::CalendarSyncResult { id, range, result } => {
-                            if sync_flight.is_some_and(|(active, requested, _)| active == id && requested == range) {
+                            if let Some((_, _, started)) = sync_flight.filter(|(active, requested, _)| *active == id && *requested == range) {
+                                timings.sync = Some(started.elapsed());
                                 sync_flight = None;
                                 match result.and_then(|(next, account)| {
                                     if next.coverage.first() != Some(&range.first) || next.coverage.last() != Some(&range.last) {
                                         return Err("Calendar synchronization returned a different date range".into());
                                     }
-                                    store.save_workiq_calendar(&next, &account).map(|saved| (saved, account))
+                                    let saving = std::time::Instant::now();
+                                    let saved = store.merge_workiq_calendar(&calendar, &next, &account)?;
+                                    timings.storage = Some(saving.elapsed());
+                                    Ok((saved, account))
                                 }) {
                                     Ok((saved, account)) => {
                                         calendar = Arc::new(saved);
@@ -2753,6 +2852,17 @@ impl Worker {
                             if let Err(error) = outcome { notify(Notice::Error(error)); }
                             Ok(())
                         }
+                        Command::SaveAskDrafts { account, drafts } => {
+                            match task_owner(&store, options.demo.is_some(), &account)
+                                .and_then(|()| store.save_ask_drafts(&account, &drafts)) {
+                                Ok(()) => { ask_drafts = Arc::new(drafts); tasks_revision += 1; }
+                                Err(error) => {
+                                    if exiting { return Err(error); }
+                                    notify(Notice::Error(error));
+                                }
+                            }
+                            Ok(())
+                        }
                         Command::SaveFollowUp(saved) => {
                             let outcome = task_owner(&store, options.demo.is_some(), &saved.account)
                                 .and_then(|()| store.save_followup(&saved));
@@ -2760,7 +2870,10 @@ impl Worker {
                                 notify(Notice::Error(error));
                             }
                             tasks_revision += 1;
-                            if let Err(error) = outcome { notify(Notice::Error(error)); }
+                            if let Err(error) = outcome {
+                                if exiting { return Err(error); }
+                                notify(Notice::Error(error));
+                            }
                             Ok(())
                         }
                         Command::DiscardFollowUp { account, key } => {
@@ -2824,6 +2937,7 @@ impl Worker {
                         Command::Exit => { exiting = true; Ok(()) },
                     };
                     if let Err(error) = result {
+                        timings.last_error = Some(error.clone());
                         if !recommendation_command { failure = Some(format!("Preparation stopped after a local operation failed: {error}")); }
                         notify(Notice::Error(error));
                     }
@@ -3081,6 +3195,7 @@ mod tests {
                 Ok(ai::Command::Prepare(request)) => {
                     assert_eq!(request.event.title, changed.title);
                     let mut prepared = request.event.clone();
+                    assert_eq!(prepared.extra.remove("tomlook_materials_candidate"), Some(false.into()));
                     for field in ["tomlook_category_meanings", "tomlook_known_categories",
                         "tomlook_calendar_context", "tomlook_material_contacts"] {
                         prepared.extra.remove(field);

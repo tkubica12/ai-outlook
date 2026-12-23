@@ -193,9 +193,49 @@ pub struct Recommendation {
     pub policy_revision: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_change: Option<Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<Undo>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Undo {
+    pub after: String,
+    pub change: Change,
+    pub verified_at: DateTime<FixedOffset>,
+}
+
+impl Undo {
+    pub fn verified(operation: &Operation, after: &Event, now: DateTime<FixedOffset>) -> Option<Self> {
+        let before = &operation.event;
+        if before.id != after.id { return None; }
+        let change = match &operation.change {
+            Change::Reschedule { .. } if before.end - before.start <= Duration::days(1) =>
+                Change::Reschedule { start: before.start, end: before.end },
+            Change::Text(edit) if edit.body.is_none() && edit.title.is_some() =>
+                Change::Text(crate::changes::TextEdit { title: Some(before.title.clone()), body: None }),
+            Change::Category(_) | Change::ClearCategory => {
+                let original = real_categories(before);
+                let category = original.iter().find(|s| !s.eq_ignore_ascii_case("follow")).cloned();
+                // Never offer a lossy undo of a multi-category meeting.
+                if replacement_categories(after, category.as_deref()) != original { return None; }
+                category.map_or(Change::ClearCategory, Change::Category)
+            }
+            _ => return None,
+        };
+        validate_manual_change(after, &change).ok()?;
+        Some(Self { after: crate::scheduler::fingerprint(after), change, verified_at: now })
+    }
 }
 
 impl Recommendation {
+    pub fn undo_target<'a>(&self, account: &str, calendar: &'a Calendar) -> Option<&'a Event> {
+        let undo = self.undo.as_ref()?;
+        let current = &calendar.events[calendar.event_index(&self.event_id)?];
+        (self.account == account && self.state == State::Applied
+            && crate::scheduler::fingerprint(current) == undo.after
+            && validate_manual_change(current, &undo.change).is_ok()).then_some(current)
+    }
+
     pub fn dismissal_key(&self) -> Option<String> {
         if matches!(self.suggestion.kind, Kind::Manual | Kind::PriorityConflict) {
             return None;
@@ -250,6 +290,7 @@ impl Recommendation {
             created_at: now,
             policy_revision: POLICY_REVISION,
             manual_change: None,
+            undo: None,
         })
     }
 
@@ -287,6 +328,7 @@ impl Recommendation {
             created_at: now,
             policy_revision: POLICY_REVISION,
             manual_change: Some(change),
+            undo: None,
         })
     }
 

@@ -291,7 +291,7 @@ impl Tomlook {
 
     pub(super) fn go_today(&mut self) {
         self.mini_anchor = None;
-        let today = Local::now().date_naive();
+        let today = self.calendar_today();
         if let Some(selection) = self.date_selection {
             self.date_selection = Some(DateSelection {
                 first: today,
@@ -952,12 +952,54 @@ impl Tomlook {
         response.context_menu(|ui| self.meeting_actions(ui, index));
     }
 
+    fn day_status(&self, date: NaiveDate) -> &'static str {
+        if !self.calendar.coverage.contains(&date) {
+            return "Not synced";
+        }
+        let now = Local::now();
+        if self.preview || self.interaction_trace.is_some()
+            || tomlook::calendar_sync::Window::new(now.date_naive()).is_ok_and(|w|
+                w.fresh(date, &self.activity.freshness, now.to_utc())) {
+            "Up to date"
+        } else {
+            "Out of date"
+        }
+    }
+
+    fn day_badge(&self, ui: &mut egui::Ui, date: NaiveDate) {
+        let status = self.day_status(date);
+        let color = match status {
+            "Not synced" => ui.visuals().warn_fg_color,
+            "Out of date" => ui.visuals().text_color(),
+            _ => ui.visuals().weak_text_color(),
+        };
+        let label = self.preferences.language.text(status);
+        let mut hint = label.to_string();
+        if let Some(stamp) = self.activity.freshness.get(&date) {
+            hint.push_str(&format!(" · {}", stamp.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
+        }
+        ui.add(egui::Label::new(RichText::new(label).small().color(color)).truncate()).on_hover_text(hint);
+    }
+
     pub(super) fn month(&mut self, ui: &mut egui::Ui) {
+        if ui.available_width() < 550.0 || ui.available_height() < 470.0 {
+            let size = ui.available_size().max(Vec2::new(550.0, 470.0));
+            egui::ScrollArea::both().id_salt("compact-month").show(ui, |ui| {
+                ui.set_width(size.x);
+                ui.set_height(size.y);
+                self.month_grid(ui);
+            });
+        } else {
+            self.month_grid(ui);
+        }
+    }
+
+    fn month_grid(&mut self, ui: &mut egui::Ui) {
         let language = self.preferences.language;
         let dates = View::Month.days(self.anchor);
         let query = tomlook::calendar::SearchQuery::new(&self.query);
-        let width = (ui.available_width() - 6.0 * 6.0) / 7.0;
-        let height = ((ui.available_height() - 30.0 - 5.0 * 6.0) / 6.0).max(94.0);
+        let gap = ui.spacing().item_spacing;
+        let width = ((ui.available_width() - gap.x * 6.0) / 7.0).floor();
         ui.horizontal(|ui| {
             for weekday in [
                 "Monday",
@@ -970,64 +1012,38 @@ impl Tomlook {
             ] {
                 ui.add_sized(
                     [width, 24.0],
-                    egui::Label::new(RichText::new(language.text(weekday)).small()),
+                    egui::Label::new(RichText::new(language.text(weekday)).small()).truncate(),
                 );
             }
         });
-        for week in dates.chunks(7) {
-            ui.horizontal_top(|ui| {
-                for date in week {
-                    let frame = egui::Frame::new().inner_margin(6).stroke(Stroke::new(
-                        1.0,
-                        ui.visuals().widgets.noninteractive.bg_stroke.color,
-                    ));
-                    frame.show(ui, |ui| {
-                        ui.set_min_size(Vec2::new((width - 12.0).max(40.0), height - 12.0));
-                        ui.set_max_width((width - 12.0).max(40.0));
-                        if ui
-                            .button(
-                                RichText::new(language.text(&(date.day().to_string()))).color(
-                                    if *date == Local::now().date_naive() {
-                                        self.accent()
-                                    } else {
-                                        ui.visuals().text_color()
-                                    },
-                                ),
-                            )
-                            .clicked()
-                        {
-                            self.choose_dates(*date, *date);
-                        }
-                        let indices = self
-                            .calendar
-                            .days
-                            .get(date)
-                            .map(|day| {
-                                day.events
-                                    .iter()
-                                    .copied()
-                                    .filter(|i| self.matches_event(*i, &query))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        for index in indices.iter().take(3) {
-                            self.event_button(ui, *index, *date, Vec2::new(width - 12.0, 23.0));
-                        }
-                        if indices.len() > 3
-                            && ui
-                                .small_button(
-                                    language.text(&(format!("+{} more", indices.len() - 3))),
-                                )
-                                .clicked()
-                        {
-                            self.choose_dates(*date, *date);
-                        }
-                        if !self.calendar.coverage.contains(date) {
-                            ui.weak(language.text("Not synced"));
-                        }
-                    });
+        let height = ((ui.available_height() - gap.y * 5.0) / 6.0).floor();
+        let (grid, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        for (i, date) in dates.iter().enumerate() {
+            let origin = grid.min + Vec2::new((i % 7) as f32 * (width + gap.x), (i / 7) as f32 * (height + gap.y));
+            let rect = egui::Rect::from_min_size(origin, Vec2::new(width, height));
+            ui.painter().rect_stroke(rect, 3, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
+            let mut cell = ui.new_child(egui::UiBuilder::new().id_salt(("month-day", date))
+                .max_rect(rect.shrink(3.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+            cell.set_clip_rect(ui.clip_rect().intersect(rect));
+            cell.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+            cell.spacing_mut().button_padding = Vec2::new(3.0, 2.0);
+            cell.horizontal(|ui| {
+                let color = if *date == self.calendar_today() { self.accent() } else { ui.visuals().text_color() };
+                if ui.button(RichText::new(date.day().to_string()).color(color)).clicked() {
+                    self.choose_dates(*date, *date);
                 }
+                self.day_badge(ui, *date);
             });
+            let indices = self.calendar.days.get(date).into_iter().flat_map(|day| day.events.iter().copied())
+                .filter(|index| self.matches_event(*index, &query)).collect::<Vec<_>>();
+            let rows = (cell.available_height() / 25.0).floor() as usize;
+            let shown = if indices.len() <= rows { indices.len() } else { rows.saturating_sub(1) }.min(3);
+            for &index in &indices[..shown] {
+                self.event_button(&mut cell, index, *date, Vec2::new(width - 6.0, 23.0));
+            }
+            if indices.len() > shown && cell.small_button(language.text(&format!("+{} more", indices.len() - shown))).clicked() {
+                self.choose_dates(*date, *date);
+            }
         }
     }
 
@@ -1063,18 +1079,13 @@ impl Tomlook {
                 ui.horizontal(|ui| {
                     ui.add_space(48.0);
                     for date in &dates {
-                        ui.add_sized(
-                            [day_width - 8.0, 35.0],
-                            egui::Label::new(
-                                RichText::new(language.date(*date, false)).strong().color(
-                                    if *date == Local::now().date_naive() {
-                                        self.accent()
-                                    } else {
-                                        ui.visuals().text_color()
-                                    },
-                                ),
-                            ),
-                        );
+                        ui.allocate_ui_with_layout(Vec2::new(day_width - 8.0, 35.0),
+                            egui::Layout::top_down(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                let color = if *date == self.calendar_today() { self.accent() } else { ui.visuals().text_color() };
+                                ui.add(egui::Label::new(RichText::new(language.date(*date, false)).strong().color(color)).truncate());
+                                self.day_badge(ui, *date);
+                            });
                     }
                 });
                 let first = 0.0_f32;
@@ -1179,13 +1190,16 @@ impl Tomlook {
                             Calendar::layout_slots(&mut day.timed);
                         }
                         if !self.calendar.coverage.contains(date) {
-                            ui.painter().text(
-                                egui::pos2(x + 8.0, rect.top() + 6.0),
-                                egui::Align2::LEFT_TOP,
-                                language.text("Not synced"),
-                                egui::FontId::proportional(11.0),
-                                ui.visuals().weak_text_color(),
-                            );
+                            let area = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(day_width, height)).intersect(ui.clip_rect());
+                            if area.is_positive() {
+                                let painter = ui.painter().with_clip_rect(area);
+                                let mut left = area.left() - area.height();
+                                while left < area.right() {
+                                    painter.line_segment([egui::pos2(left, area.bottom()), egui::pos2(left + area.height(), area.top())],
+                                        Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.12)));
+                                    left += 16.0;
+                                }
+                            }
                         }
                         let column_width = day_width - 8.0;
                         let content_width = timeline_content_width(column_width, &day.timed);
@@ -1229,9 +1243,6 @@ impl Tomlook {
                                 );
                                 let mut cards = Vec::new();
                                 for slot in day.timed {
-                                    if !self.matches_event(slot.event, &query) {
-                                        continue;
-                                    }
                                     let width = content_width / slot.lanes.max(1) as f32;
                                     let y =
                                         lane_rect.top() + (slot.start_minute / 60.0 - first) * 58.0;
@@ -1250,7 +1261,7 @@ impl Tomlook {
                                     cards.push(card);
                                     self.event_card(ui, slot.event, card);
                                     let visible = card.intersect(ui.clip_rect());
-                                    if visible.is_positive() && meeting::editable(&self.calendar.events[slot.event]) {
+                                    if visible.is_positive() && meeting::movable(&self.calendar.events[slot.event]) {
                                         handles.push((slot.event, visible));
                                     }
                                 }
@@ -1271,7 +1282,8 @@ pub(super) enum CardDragMode { Move, Start, End }
 /// An owned meeting held on the timeline; it becomes a confirmed reschedule after release.
 #[derive(Clone, Debug)]
 pub(super) struct CardDrag {
-    pub(super) event: usize,
+    event: String,
+    fingerprint: String,
     pub(super) mode: CardDragMode,
     origin: egui::Pos2,
     /// Minutes between the meeting start and the grab point.
@@ -1311,24 +1323,29 @@ impl Tomlook {
                     let Some(&(index, card)) = handles.iter().find(|(_, card)| card.contains(pos)) else { continue; };
                     let event = &self.calendar.events[index];
                     let (day, start, end) = meeting::schedule_of(event.start, event.end);
-                    // Meetings crossing midnight keep their time editor; the timeline moves one day at a time.
-                    if (event.end - event.start).num_minutes() > 1440 || !dates.contains(&day) { continue; }
-                    self.card_drag = Some(CardDrag { event: index, mode: mode_at(card, pos), origin: pos,
+                    if !meeting::movable(event) || !dates.contains(&day) || end <= start { continue; }
+                    self.card_drag = Some(CardDrag { event: event.id.clone(), fingerprint: tomlook::scheduler::fingerprint(event),
+                        mode: mode_at(card, pos), origin: pos,
                         grab: minute(pos.y) - i32::from(start), moved: false, day, start, end });
                 }
                 egui::Event::PointerMoved(pos) => {
                     let Some(drag) = &mut self.card_drag else { continue; };
                     if !drag.moved && pos.distance(drag.origin) < 6.0 { continue; }
                     drag.moved = true;
-                    let Some(event) = self.calendar.events.get(drag.event) else { self.card_drag = None; continue; };
+                    let Some(index) = self.calendar.event_index(&drag.event) else { self.card_drag = None; continue; };
+                    let event = &self.calendar.events[index];
                     let (day, start, end) = meeting::schedule_of(event.start, event.end);
+                    if end <= start || !meeting::movable(event) {
+                        self.card_drag = None;
+                        continue;
+                    }
                     let at = minute(pos.y).clamp(0, 1440);
                     match drag.mode {
                         CardDragMode::Move => {
                             let duration = i32::from(end - start);
                             let column = ((pos.x - rect.left() - 48.0) / day_width).floor()
                                 .clamp(0.0, (dates.len() - 1) as f32) as usize;
-                            let first = (at - drag.grab).clamp(0, 1440 - duration.min(1440));
+                            let first = ((at - drag.grab + 7) / 15 * 15).clamp(0, 1440 - duration.min(1440));
                             drag.day = dates[column];
                             drag.start = first as u16;
                             drag.end = (first + duration).min(1440) as u16;
@@ -1347,12 +1364,21 @@ impl Tomlook {
                 }
                 egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
                     let Some(drag) = self.card_drag.take() else { continue; };
-                    let Some(event) = self.calendar.events.get(drag.event).cloned() else { continue; };
-                    if drag.moved
-                        && let Some((start, end)) = meeting::schedule_times(drag.day, drag.start, drag.end)
-                        && (start != event.start || end != event.end) {
-                        self.selected = Some(drag.event);
+                    let Some(index) = self.calendar.event_index(&drag.event) else { continue; };
+                    let event = self.calendar.events[index].clone();
+                    if !drag.moved || tomlook::scheduler::fingerprint(&event) != drag.fingerprint { continue; }
+                    let times = match drag.mode {
+                        CardDragMode::Move => meeting::schedule_at(drag.day, drag.start)
+                            .map(|start| (start, (start + (event.end - event.start)).with_timezone(&Local).fixed_offset())),
+                        CardDragMode::Start => meeting::schedule_at(drag.day, drag.start).map(|start| (start, event.end)),
+                        CardDragMode::End => meeting::schedule_at(drag.day, drag.end).map(|end| (event.start, end)),
+                    };
+                    if let Some((start, end)) = times.filter(|(start,end)| end > start) {
+                        if start == event.start && end == event.end { continue; }
+                        self.select(index);
                         self.choose_meeting_action(event, tomlook::recommendations::Change::Reschedule { start, end });
+                    } else {
+                        self.error = Some("Choose an unambiguous local time and a duration of up to 24 hours.".into());
                     }
                 }
                 egui::Event::PointerGone => { self.card_drag = None; }

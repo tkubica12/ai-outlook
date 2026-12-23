@@ -261,6 +261,9 @@ pub struct Tomlook {
     assistant_context: Option<Event>,
     assistant_revision: Option<String>,
     assistant_states: BTreeMap<Option<String>, AssistantState>,
+    draft_owner: Option<String>,
+    saved_questions: BTreeMap<String, String>,
+    autosave_due: Option<std::time::Instant>,
     context_error: Option<String>,
     focus_assistant: bool,
     question: String,
@@ -463,6 +466,9 @@ impl Tomlook {
         }
         app.startup = startup;
         app.interaction_trace = interaction_trace;
+        if measurement && !preview && env!("CARGO_BIN_NAME") == "tomlook-acceptance" {
+            app.anchor = tomlook::calendar::fixture_anchor();
+        }
         app
     }
 
@@ -571,6 +577,9 @@ impl Tomlook {
             assistant_context: None,
             assistant_revision: None,
             assistant_states: BTreeMap::new(),
+            draft_owner: None,
+            saved_questions: BTreeMap::new(),
+            autosave_due: None,
             context_error: None,
             focus_assistant: false,
             question: String::new(),
@@ -608,12 +617,16 @@ impl Tomlook {
     }
 
     fn command(&mut self, command: Command) {
+        self.try_command(command);
+    }
+
+    fn try_command(&mut self, command: Command) -> bool {
         let Some(worker) = &self.worker else {
             self.error = Some("The storage worker is unavailable. Restart Tomlook.".into());
-            return;
+            return false;
         };
         match worker.commands.try_send(command) {
-            Ok(()) => {}
+            Ok(()) => return true,
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 self.error = Some("Local queue is full. Nothing was submitted; try again.".into());
             }
@@ -621,6 +634,7 @@ impl Tomlook {
                 self.error = Some("The storage worker is unavailable. Restart Tomlook.".into());
             }
         }
+        false
     }
 
     fn receive(&mut self) {
@@ -711,8 +725,23 @@ impl Tomlook {
                     }
                     self.calendar = calendar;
                     if self.calendar_owner != calendar_owner {
-                        self.invitations = Default::default();
                         self.invalidate_connection_answers();
+                        if self.calendar_owner.is_some() {
+                            self.question.clear();
+                            self.assistant_states.clear();
+                            self.assistant_context = None;
+                            self.assistant_revision = None;
+                            self.detached_ask = Default::default();
+                            self.assistant_detached = false;
+                            self.followup = Default::default();
+                            self.briefing = None;
+                            self.selected = None;
+                            self.detail_revision += 1;
+                        }
+                        self.draft_owner = None;
+                        self.saved_questions.clear();
+                        self.card_drag = None;
+                        self.invitations = Default::default();
                         self.research_recoveries = Default::default();
                     }
                     self.calendar_owner = calendar_owner;
@@ -1310,7 +1339,8 @@ impl Tomlook {
         }
     }
 
-    fn exit(&self, context: &egui::Context) {
+    fn exit(&mut self, context: &egui::Context) {
+        if !self.save_drafts(context, true) { return; }
         if let Some(tray) = &self.tray {
             tray.exit(context);
         } else {
@@ -1330,6 +1360,11 @@ impl eframe::App for Tomlook {
         self.sync_proposal_confirmation();
         self.receive_ask_inputs(context);
         self.sync_detached_ask(context);
+        let closing = context.input(|input| input.viewport().close_requested());
+        if !self.save_drafts(context, closing) && closing {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(tray) = &self.tray { tray.exiting.store(false, std::sync::atomic::Ordering::Release); }
+        }
         if let Some(trace) = &self.startup
             && trace.idle
         {
@@ -1532,6 +1567,7 @@ impl eframe::App for Tomlook {
         });
         self.overlays(&context);
         self.connection_dialog(&context);
+        self.save_drafts(&context, false);
         if self.interaction_trace.is_some() {
             if let (Some(profile), Some(started)) = (&mut self.render_profile, interaction_started)
             {
@@ -1570,6 +1606,14 @@ impl eframe::App for Tomlook {
 }
 
 impl Tomlook {
+    fn calendar_today(&self) -> NaiveDate {
+        if self.interaction_trace.is_some() {
+            tomlook::calendar::fixture_anchor()
+        } else {
+            Local::now().date_naive()
+        }
+    }
+
     fn interaction_state(&self, context: &egui::Context) -> serde_json::Value {
         let view = match self.preferences.view {
             View::Day => "day",
@@ -1583,7 +1627,7 @@ impl Tomlook {
             "events": self.calendar.events.len(),
             "view": view,
             "anchor": self.anchor.to_string(),
-            "today": Local::now().date_naive().to_string(),
+            "today": self.calendar_today().to_string(),
             "previous": self.preferences.view.shift(self.anchor, -1).to_string(),
             "next": self.preferences.view.shift(self.anchor, 1).to_string(),
             "palette": self.palette,

@@ -68,8 +68,11 @@ Restore it from the tray icon (**Open Tomlook**) or by starting Tomlook again.
   category stripe; accepted ones have full cards with category colors. A
   lined-document icon means Insights are ready, a checked document means notes
   are ready.
-- **Coverage:** days that were never synchronized show **Not synced** and are
-  never treated as free. All-day events keep their calendar dates; timed
+- **Coverage:** day headers and month cells distinguish **Up to date**,
+  **Out of date** and **Not synced**. Hover for the last saved refresh time
+  when available. Unsynchronized columns are hatched and are never treated
+  as free. Near dates age after 15 minutes, dates more than two weeks away
+  after six hours. All-day events keep their calendar dates; timed
   events use your local time zone.
 
 ## Invitation queue
@@ -177,7 +180,16 @@ Escape cancels the drag. Each change opens a confirmation first; only the
 changed time or title is written, attendees receive the update, and moving
 one occurrence turns it into an exception. Meetings organized by others,
 all-day events and meetings longer than a day cannot be dragged. Editing the
-description stays in Outlook.
+description stays in Outlook. Changing only the day preserves the original
+start time and elapsed duration, including overnight meetings. A drag snaps
+the moved start or resized edge, not the other edge. The time editor does
+not support meetings longer than 24 hours or ambiguous or missing local times.
+
+**Settings → Change history** lists applied edits for the current calendar.
+**Undo** opens a new confirmation for an unchanged meeting after a verified
+move, title-only rename, or category change that can be reversed exactly.
+It does not restore deleted meetings, undo responses or resend uncertain
+operations. Restoring a title or time may notify attendees again.
 
 The two Ask AI actions also work from **Shift+F10** and **Meeting actions**.
 They switch directly to **Thorough**, bypassing Auto, and preserve unsent questions.
@@ -303,6 +315,13 @@ repositories, GitHub and WebIQ.
   not verified facts.
 - Older English-only Insights can gain Czech by a translation-only update,
   labeled as such.
+- Whitespace differences in the title or location and reordering the same
+  attendee list do not by themselves trigger new research. Explicit research
+  and periodic refresh still work.
+- **Settings → Diagnostics** shows the latest elapsed times for background
+  sync, the visible WorkIQ read, saving a refresh, waiting for Insights and
+  processing that request. It also shows queue counts and recent errors.
+  These local measurements are reset when you exit.
 
 ## Ask
 
@@ -310,6 +329,9 @@ repositories, GitHub and WebIQ.
 **Detach Ask** moves it into its own window. It answers about your whole
 calendar or about the meeting it was opened for. Enter sends, Shift+Enter
 adds a line, **Stop** cancels; hiding the panel never cancels.
+With a calendar account, unsent questions are autosaved locally per meeting
+and separately for the global editor. Clearing or submitting the text removes
+the draft. Restoring a draft never submits it or restores chat history.
 
 | Mode | Model | Limits |
 |---|---|---|
@@ -467,7 +489,8 @@ Quick AI request without tools drafts a subject and body from the notes and
 marks uncertain items. Choose recipients (organizer and attendees by default),
 edit, then **Copy** or **Open in Outlook** (a `mailto:` link; very long bodies
 are copied to the clipboard instead). The draft is kept per meeting until
-**Discard**. Tomlook never sends e-mail or creates Outlook drafts.
+**Discard**. Valid edits are autosaved while typing, on focus loss, and
+when quitting. Tomlook never sends e-mail or creates Outlook drafts.
 
 ## Feedback on AI output
 
@@ -587,9 +610,11 @@ center entry.
 
 ## Updates
 
-**Settings → Updates** shows the version, the last check and a verified update
-ready to install, with **Check now** and the automatic-check switch. Tomlook
-checks about a minute after start and then daily. A verified update installs
+**Settings → Updates** shows the version, last successful check and, when
+a newer attempt has not succeeded, the time of that attempt in the current
+session. **Check now** and automatic checks fetch the signed manifest directly
+from GitHub Releases, without using the anonymous GitHub API quota. Automatic
+checks run daily and retry temporary failures after one hour. A verified update installs
 with **Restart now** or when you exit Tomlook; a failed replacement rolls
 back. If the folder is not writable or the executable was renamed, only
 **Open release page** is offered. See

@@ -87,9 +87,8 @@ impl Tomlook {
         {
             draft.updated_at = chrono::Utc::now().max(draft.created_at);
             let draft = draft.clone();
-            self.command(Command::SaveFollowUp(Box::new(draft)));
+            self.followup.dirty = !self.try_command(Command::SaveFollowUp(Box::new(draft)));
         }
-        self.followup.dirty = false;
     }
 
     fn request_followup(&mut self, event: &Event, account: &str) {
@@ -164,9 +163,8 @@ impl Tomlook {
                         if let Some(previous) = previous.filter(|previous| previous.key != saved.key) {
                             self.command(Command::DiscardFollowUp { account: previous.account, key: previous.key });
                         }
-                        self.command(Command::SaveFollowUp(Box::new(saved.clone())));
+                        self.followup.dirty = !self.try_command(Command::SaveFollowUp(Box::new(saved.clone())));
                         self.followup.editing = Some(saved);
-                        self.followup.dirty = false;
                         self.followup.discarded = None;
                     }
                     Err(error) => self.followup.error = Some((key, error)),
@@ -475,8 +473,7 @@ impl Tomlook {
         }
         if save && valid && action.is_none() {
             draft.updated_at = chrono::Utc::now().max(draft.created_at);
-            self.command(Command::SaveFollowUp(Box::new(draft.clone())));
-            self.followup.dirty = false;
+            self.followup.dirty = !self.try_command(Command::SaveFollowUp(Box::new(draft.clone())));
         }
         if !matches!(action, Some(Action::Discard(_))) {
             self.followup.editing = Some(draft);

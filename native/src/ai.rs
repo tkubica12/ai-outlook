@@ -657,6 +657,7 @@ enum Completion {
     },
     WorkiqCalendar {
         generation: u64,
+        started: std::time::Instant,
         result: Result<Arc<crate::calendar::Calendar>, String>,
         connection: Arc<crate::workiq::connection::Connection>,
         range: crate::workiq::connection::Range,
@@ -1124,13 +1125,14 @@ impl Engine {
                         hosted_cancel = Some(cancel);
                         let shutdown = stopped.clone();
                         notify(Notice::HostedWorkiq { busy: true, ready: true, message: format!("Refreshing calendar {} through {}...", range.first, range.last) });
+                        let started = std::time::Instant::now();
                         tasks.spawn(async move {
                             let operation = async {
                                 tokio::time::timeout(Duration::from_secs(120), connection.calendar(range))
                                     .await.map_err(|_| "Calendar refresh exceeded its two-minute deadline")?
                             };
                             let result = hosted_check(cancelled, shutdown, operation).await.map(Arc::new);
-                            Completion::WorkiqCalendar { generation, result, connection, range, background }
+                            Completion::WorkiqCalendar { generation, started, result, connection, range, background }
                         });
                     }
                     if !stopping && !photos_busy && !photos_queue.is_empty()
@@ -2285,7 +2287,7 @@ impl Engine {
                                         Err(error) => telemetry.failure("workiq", &error, None),
                                     }
                                 }
-                                Some(Ok(Completion::WorkiqCalendar { generation, result, connection, range, background })) => {
+                                Some(Ok(Completion::WorkiqCalendar { generation, started, result, connection, range, background })) => {
                                     hosted_cancel = None;
                                     if generation == workiq_generation && !stopping {
                                         let result = if let Some(id) = background {
@@ -2299,7 +2301,7 @@ impl Engine {
                                         } else { result.and_then(|calendar| {
                                             let count = calendar.events.len();
                                             let sender = wake.as_ref().ok_or("Calendar storage is unavailable")?;
-                                            sender.try_send(crate::worker::Command::WorkiqCalendar { calendar, account: connection.account.clone() })
+                                            sender.try_send(crate::worker::Command::WorkiqCalendar { started, calendar, account: connection.account.clone() })
                                                 .map_err(|_| "Calendar could not reach storage; previous cache preserved")?;
                                             Ok(count)
                                         }) };

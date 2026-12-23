@@ -23,12 +23,10 @@ fn connector_identity_changes_rebind_worker_jobs_and_empty_identity_restores_bas
     use std::sync::atomic::Ordering;
     use std::time::Duration as Wait;
     let root = tempfile::tempdir().unwrap();
-    let calendar = Calendar::build(
-        calendar::fixture(200),
-        calendar::fixture_coverage(),
-        Vec::new(),
-    )
-    .unwrap();
+    let now = Local::now();
+    let events = calendar::demo(now, 200);
+    let coverage = events.iter().map(|event| event.calendar_dates().0).collect();
+    let calendar = Calendar::build(events, coverage, Vec::new()).unwrap();
     let preferences = Preferences {
         paused: true,
         ..Default::default()

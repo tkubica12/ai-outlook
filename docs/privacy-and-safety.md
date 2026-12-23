@@ -27,7 +27,13 @@ file permissions; only the files marked DPAPI are additionally encrypted.
 | `company-icons\` | Cached company favicons |
 | `notification-icon.png`, `instance.lock` | Notification icon and the single-instance lock |
 
-Not stored on disk: ordinary Ask conversations (memory only, cleared on
+Unsent Ask text is saved in `tomlook.db` for the active calendar account
+(up to 32 contexts, 8,000 characters each). Clear the input or submit the
+question to clear its local draft. Follow-up e-mails are saved separately.
+Neither is sent by autosave. These drafts use the profile's file permissions,
+not additional encryption.
+
+Not stored on disk: ordinary sent Ask conversations (memory only, cleared on
 exit), participant photos (memory only, at most 128), Azure and MSX access
 tokens, and WorkIQ access tokens. Full invitation bodies are never synchronized.
 Feedback, tasks and customers are never sent anywhere automatically, and
@@ -71,7 +77,7 @@ previous executable is kept as `Tomlook.exe.old` until the next start.
 | GitHub connector | `api.githubcopilot.com/mcp/` (read-only), `github.com/login/device`, `github.com/login/oauth/access_token`, `api.github.com/user` | Sign-in, token renewal and repository reads |
 | Foundry | The configured `*.services.ai.azure.com` endpoint, token via Azure CLI | Only for Ask in **Auto** mode |
 | MSX | `microsoftsales.crm.dynamics.com/api/mcp`, `api.fabric.microsoft.com/v1/mcp/powerbi`; Dataverse sign-in at `login.microsoftonline.com` via `vscode.dev/redirect`, Power BI tokens via Azure CLI | When MSX is enabled and signed in: customer timeline, preparation of customer meetings, Thorough Ask |
-| Updates | `api.github.com/repos/tkubica12/ai-outlook/releases/latest`, downloads from `github.com` / `*.githubusercontent.com` | About a minute after start, then daily; unauthenticated, no user data |
+| Updates | Release assets from `github.com/tkubica12/ai-outlook/releases/` and `*.githubusercontent.com` | Daily when enabled, or on demand; no GitHub API token or account data |
 | Company icons | `https://<domain>/favicon.ico` (or `www.<domain>`) | When an external company is shown; only the domain is sent, only public IP addresses, no redirects, bounded size |
 
 **Join** links and `mailto:` drafts are opened by Windows in your browser,
@@ -188,11 +194,16 @@ Every write follows the same rules:
    Unfinished changes to ended meetings expire and are never submitted. Only a
    definitive rejection allows a new, explicit approval. Rejections keep the
    HTTP status and an allowlisted error code, never provider message bodies.
-5. **No rollback.** Multi-part writes stop at the first failure; verified
+5. **No automatic rollback.** Multi-part writes stop at the first failure; verified
    parts stay. With attendees, an uncertain outcome may mean invitations were
    already sent; check Outlook first.
 6. **Shutdown.** Exit finishes approved operations instead of cancelling
    them; anything interrupted becomes uncertain, never retried on restart.
+
+**Undo** is a new approved write, not a replay. The stored original approval
+and verified result must support an exact inverse. The current event and
+calendar account are checked again before dispatch and at the provider.
+There is no automatic reversal of a deletion, response or uncertain write.
 
 Series masters are never written. Private events use Outlook's private
 sensitivity, which delegates with permission may still read; it is not
@@ -209,13 +220,17 @@ local only.
 
 ## Updates
 
-- One unauthenticated request to the GitHub Releases API, about a minute
-  after start and then daily; failed checks retry after an hour. Drafts and
-  prereleases are ignored; only a strictly newer version is considered.
+- Checks use GitHub's direct `releases/latest/download/` links, not the REST
+  API or the signed-in GitHub connector. Automatic checks wait at least one
+  minute after launch and 24 hours after a successful check. Temporary
+  failures retry after an hour; invalid signatures are rejected.
 - `tomlook-update.json` and its `.sig` (each at most 64 KiB) are downloaded and
   the **Ed25519 signature is verified against the public keys built into
   Tomlook before the manifest is parsed**. The manifest must name Tomlook,
   the release tag, its GitHub release page and the expected archive.
+  If the two files belong to different releases the signature check fails.
+  Only a strictly newer stable version is downloaded, using the exact signed
+  tag and archive name instead of a moving `latest` link.
 - The ZIP (at most 150 MB) must match the signed size and SHA-256 and contain
   only `Tomlook.exe`, `LICENSE` and `THIRD_PARTY_NOTICES.txt`; the extracted
   executable must match its signed SHA-256 and is hashed again before

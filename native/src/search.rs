@@ -8,7 +8,8 @@ const WORD_LIMIT: usize = 64;
 pub(crate) struct Index {
     words: Vec<Word>,
     word_ids: BTreeMap<String, usize>,
-    documents: Vec<Vec<Field>>,
+    fields: Vec<Field>,
+    documents: Vec<Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -158,6 +159,9 @@ fn distance(left: &[char], right: &[char], limit: u8) -> Option<u8> {
 impl Index {
     pub fn build(events: &[Event]) -> Self {
         let mut index = Self::default();
+        // Repeated attendees, locations and series titles share their token lists.
+        // Keep the field name in the key so match ranking and evidence stay exact.
+        let mut field_ids = BTreeMap::new();
         for event in events {
             let mut fields = Vec::new();
             for (name, text) in [
@@ -173,6 +177,10 @@ impl Index {
                     .iter()
                     .map(|text| ("attendee", text.as_str())),
             ) {
+                if let Some(&id) = field_ids.get(&(name, text)) {
+                    fields.push(id);
+                    continue;
+                }
                 let parts = words(text);
                 let mut ids = BTreeSet::new();
                 for start in 0..parts.len() {
@@ -193,7 +201,10 @@ impl Index {
                         ids.insert(id);
                     }
                 }
-                fields.push(Field {
+                let field = index.fields.len();
+                field_ids.insert((name, text), field);
+                fields.push(field);
+                index.fields.push(Field {
                     name,
                     key: key(text),
                     words: ids.into_iter().collect(),
@@ -255,7 +266,8 @@ impl Index {
         };
         for term in &query.terms {
             let mut best = None;
-            for field in &self.documents[index] {
+            for &id in &self.documents[index] {
+                let field = &self.fields[id];
                 let field_cost = match field.name {
                     "title" => 0,
                     "organizer" | "attendee" => 1,
