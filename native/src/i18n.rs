@@ -3957,6 +3957,10 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ("Retry sync", "Zkusit synchronizaci znovu"),
     ("Open AI connection", "Otevřít připojení AI"),
     ("Install Copilot CLI", "Nainstalovat Copilot CLI"),
+    (
+        "The configured Copilot version is gone and no compatible installed package was found. Update Copilot CLI or set runtime in connections.json.",
+        "Nastavená verze Copilotu už není k dispozici a žádný kompatibilní balíček se nenašel. Aktualizujte Copilot CLI nebo nastavte runtime v connections.json.",
+    ),
     ("Open Insights activity", "Otevřít průběh zjišťování"),
     ("Turn on automatic checks", "Zapnout automatickou kontrolu"),
     ("Enter key", "Zadat klíč"),

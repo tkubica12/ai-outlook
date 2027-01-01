@@ -224,7 +224,9 @@ categories, **Private** (also selects your existing personal category),
 default 30, uncategorized, never with attendees or Teams). Cached conflicts
 and unsynchronized days are shown as warnings. Private uses Outlook's private
 sensitivity, which delegates with permission can still read; all parts of a
-private event, including travel blocks, are private.
+private event, including travel blocks, are private. Both **Start** and **End**
+move in 15-minute steps. Drag either slider or focus it and use the left and
+right arrow keys for one step at a time.
 
 **Attendees:** type a name or e-mail. Suggestions come from people you meet
 and, when WorkIQ is connected, a read-only directory search. Each attendee is

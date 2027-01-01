@@ -98,6 +98,16 @@ isolated child process.
    one-time code and approve GitHub Copilot CLI sign-in. Tomlook waits without
    opening a terminal or browser automatically; **Cancel AI sign-in** stops it.
 
+**After a CLI update:** an existing explicit path always wins. If the
+configured `runtime.node` or `copilot-runtime.exe` disappears from
+`%LOCALAPPDATA%\copilot\pkg\win32-x64\<version>\prebuilds\win32-x64\`,
+Tomlook uses the newest complete `@github/copilot` package there that
+declares the matching SDK protocol. It only selects `runtime.node` in the
+same x64 layout, skipping partial extractions, links and junctions. Setup,
+connection and sign-in use the same selection. **Settings → Setup → Check
+again** shows the resolved path. Nothing is downloaded or written back to
+`connections.json`; a missing custom path still needs a manual correction.
+
 Tomlook uses the Copilot CLI public OAuth application, requesting `read:user`
 and `read:org` to identify the authorized user and organization membership.
 It verifies the GitHub identity and saves the token in `copilot-login.db`,
@@ -233,7 +243,7 @@ profile.
 | `VCRUNTIME140.dll` was not found | Install the Visual C++ v14 Redistributable (x64) from Microsoft. |
 | SmartScreen warns on first start | The executable is not code-signed yet. Compare its hash with `SHA256SUMS.txt` from the release. |
 | "Read Tomlook connections.json …" | The profile has no `connections.json`; create it as in [GitHub Copilot](#github-copilot-ai). |
-| "Configure an absolute path to an installed compatible copilot.exe …" | `runtime` in `connections.json` is wrong or the CLI is not installed. |
+| "Configure an absolute path …" or "The configured Copilot version is gone …" | Install or update Copilot CLI, or correct `runtime` in `connections.json`, then check again in Setup. |
 | "Choose either use_stored_login or copilot_credential_env, not both" | Remove one of the two options. |
 | Copilot connects but is rejected | Only the stored `user` identity of Tomlook's isolated Copilot home is accepted, never `gh` or environment identities; sign in again from the GitHub Copilot dialog. |
 | Days show **Not synced** | WorkIQ is not connected or synchronization failed; see WorkIQ status and **Retry sync**. Unsynced days are never shown as free. |

@@ -18,6 +18,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod runtime;
+
 struct WorkiqRead<F> {
     fetch: F,
     recorder: Arc<Recorder>,
@@ -332,7 +335,9 @@ fn app_credential_env(name: &str) -> bool {
 
 impl Config {
     pub fn load(root: &Path) -> Result<Self, String> {
-        let config = Self::read(root)?;
+        let mut config = Self::read(root)?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        runtime::resolve(&mut config.runtime)?;
         config.validate()?;
         Ok(config)
     }

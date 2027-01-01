@@ -116,6 +116,20 @@ pub(super) fn clock(minutes: u16) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
+fn time_slider(ui: &mut egui::Ui, minutes: &mut u16, range: std::ops::RangeInclusive<u16>, label: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.strong(clock(*minutes));
+    });
+    ui.scope(|ui| {
+        // Leave a physical pixel per quarter-hour plus room for the handle at low DPI.
+        let width = 96.0 / ui.ctx().pixels_per_point() + ui.spacing().interact_size.y;
+        ui.spacing_mut().slider_width = ui.spacing().slider_width.max(width.ceil());
+        // Decimal smart aiming before the 15-minute snap skips times such as 19:00.
+        ui.add(egui::Slider::new(minutes, range).smart_aim(false).step_by(15.0).show_value(false).text(label))
+    }).inner
+}
+
 /// Local day and 15-minute-step minutes of an interval within one day, if the editor can show it.
 pub(super) fn local_interval(start: chrono::DateTime<chrono::Utc>, end: chrono::DateTime<chrono::Utc>) -> Option<(NaiveDate, u16, u16)> {
     use chrono::Timelike;
@@ -830,20 +844,11 @@ impl Tomlook {
                     .labelled_by(label.id);
                 if draft.focus_title { title.request_focus(); draft.focus_title = false; }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(language.text("Start"));
-                    ui.strong(clock(draft.start));
-                });
-                if ui.add(egui::Slider::new(&mut draft.start, 0..=1425).step_by(15.0).show_value(false)
-                    .text(language.text("Start"))).changed() && draft.end <= draft.start {
+                if time_slider(ui, &mut draft.start, 0..=1425, &language.text("Start")).changed()
+                    && draft.end <= draft.start {
                     draft.end = (draft.start + 30).min(1440);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(language.text("End"));
-                    ui.strong(clock(draft.end));
-                });
-                ui.add(egui::Slider::new(&mut draft.end, 15..=1440).step_by(15.0).show_value(false)
-                    .text(language.text("End")));
+                time_slider(ui, &mut draft.end, 15..=1440, &language.text("End"));
                 self.attendee_section(ui, &mut draft);
                 let label = ui.label(language.text("Description (optional)"));
                 ui.add(egui::TextEdit::multiline(&mut draft.description).desired_rows(2)

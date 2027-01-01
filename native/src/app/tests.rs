@@ -1285,6 +1285,52 @@ fn event_time_selection_ignores_existing_cards_and_lost_focus() {
 }
 
 #[test]
+fn new_event_mouse_drag_reaches_every_quarter_hour_on_both_sliders() {
+    for scale in [1.0, 1.5] {
+        let (mut app, _, _) = assistant_fixture();
+        app.open_event_draft(NaiveDate::from_ymd_opt(2027, 1, 8).unwrap(), 1155, 1380);
+        let context = egui::Context::default();
+        let draw = |app: &mut Tomlook, events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1366.0, 1000.0))),
+                events, ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut output = context.run_ui(input, |ui| app.event_creation_dialog(ui.ctx()));
+            output.textures_delta.clear();
+            output
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let output = draw(&mut app, vec![]);
+        let rails = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if r.rect.height() == 8.0 && r.rect.width() >= 96.0 => Some(r.rect),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(rails.len(), 2);
+        for (index, rail) in rails.into_iter().enumerate() {
+            let point = |x: i32| egui::pos2(x as f32 / scale, (rail.center().y * scale).round() / scale);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let left = (rail.left() * scale).ceil() as i32;
+            let right = (rail.right() * scale).ceil() as i32 - 1;
+            let mut seen = BTreeSet::new();
+            for x in left..=right {
+                let mut events = vec![egui::Event::PointerMoved(point(x))];
+                if x == left { events.push(button(point(x), true)); }
+                draw(&mut app, events);
+                let draft = app.event_draft.as_ref().unwrap();
+                seen.insert(if index == 0 { draft.start } else { draft.end });
+            }
+            draw(&mut app, vec![button(point(right), false)]);
+            let first = if index == 0 { 0 } else { 15 };
+            assert_eq!(seen, (0..96).map(|step| first + step * 15).collect(), "slider {index}, scale {scale}");
+        }
+    }
+}
+
+#[test]
 fn event_editor_selects_personal_privacy_and_submits_one_exact_explicit_creation_in_both_languages() {
     for language in [tomlook::i18n::Language::En, tomlook::i18n::Language::Cs] {
         let (mut app, _, mut ai_commands) = assistant_fixture();

@@ -91,6 +91,97 @@ fn conflicting_inherited_home_is_not_used_or_changed() {
     assert!(status.success());
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn removed_cli_package_recovers_only_from_complete_compatible_installs() {
+    use std::fs;
+
+    // Keep LOCALAPPDATA isolated from other tests and the real CLI installation.
+    if let Some(expected) = std::env::var_os("TOMLOOK_TEST_EXPECTED_RUNTIME") {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let result = Config::load(&local);
+        if expected == "-" {
+            assert!(result.is_err());
+        } else {
+            let config = result.unwrap().for_native_app();
+            assert_eq!(config.runtime, PathBuf::from(expected));
+            assert!(config.use_stored_login);
+            assert_eq!(
+                tomlook::setup::probe(&local).copilot.unwrap().path,
+                config.runtime
+            );
+        }
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path();
+    let check = |expected: &std::path::Path| {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "removed_cli_package_recovers_only_from_complete_compatible_installs",
+            ])
+            .env("TOMLOOK_TEST_EXPECTED_RUNTIME", expected)
+            .env("LOCALAPPDATA", local)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let packages = local.join(r"copilot\pkg\win32-x64");
+    let install = |version: &str, protocol: u32| {
+        let dir = packages.join(version);
+        let library = dir.join(r"prebuilds\win32-x64\runtime.node");
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        fs::write(&library, b"fixture").unwrap();
+        fs::write(dir.join(".extraction-complete"), []).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::json!({
+                "name":"@github/copilot", "version":version
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("copilot-sdk")).unwrap();
+        fs::write(
+            dir.join(r"copilot-sdk\sdkProtocolVersion.d.ts"),
+            format!("export declare const SDK_PROTOCOL_VERSION = {protocol};"),
+        )
+        .unwrap();
+        library
+    };
+    let file = local.join("connections.json");
+    let configure = |runtime: &std::path::Path| {
+        let json = serde_json::json!({"runtime":runtime, "use_stored_login":true}).to_string();
+        fs::write(&file, &json).unwrap();
+        json
+    };
+    let pinned = install("1.0.115-7", 4);
+    let original = configure(&pinned);
+    let latest = install("1.0.130-20", 4);
+    let older = install("1.0.130-9", 4);
+    install(".extracting-1.0.150-1", 4);
+    install("1.0.150-1", 5);
+    install("1.0.140-1", 4);
+    fs::remove_file(packages.join(r"1.0.140-1\.extraction-complete")).unwrap();
+    let unrelated = install("1.0.135-1", 4);
+    fs::rename(&unrelated, unrelated.with_file_name("copilot_runtime.dll")).unwrap();
+    check(&pinned);
+    fs::rename(packages.join("1.0.115-7"), packages.join("removed")).unwrap();
+    check(&latest);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    fs::remove_file(latest).unwrap();
+    check(&older);
+    let missing = std::path::Path::new("-");
+    configure(&local.join(r"other\1.0.115-7\prebuilds\win32-x64\runtime.node"));
+    check(missing);
+    configure(&pinned.with_file_name("unrelated.dll"));
+    check(missing);
+    configure(&pinned);
+    fs::remove_file(older).unwrap();
+    check(missing);
+}
+
 #[test]
 fn only_registered_read_tools_and_exact_public_topics_are_allowed() {
     let policy = Policy {
