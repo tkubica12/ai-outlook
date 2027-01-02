@@ -29,6 +29,7 @@ mod recommendations;
 mod settings;
 mod setup;
 mod tasks;
+mod time_edit;
 mod weekly;
 
 use event_editor::EventDraft;

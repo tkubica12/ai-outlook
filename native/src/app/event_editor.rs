@@ -1,4 +1,5 @@
 use super::*;
+use super::time_edit::{Field, TimeEdits, clock};
 use std::time::{Duration, Instant};
 use tomlook::{
     attendees::{self, Attendee, Person},
@@ -75,6 +76,7 @@ pub(super) struct EventDraft {
     pub(super) day: NaiveDate,
     pub(super) start: u16,
     pub(super) end: u16,
+    pub(super) time_edits: TimeEdits,
     pub(super) title: String,
     description: String,
     pub(super) category: Option<String>,
@@ -110,24 +112,6 @@ fn selected_times(start: u16, end: u16) -> (u16, u16) {
     let first = start.min(end).min(1425);
     let last = start.max(end).min(1440);
     (first, if last > first { last } else { (first + 30).min(1440) })
-}
-
-pub(super) fn clock(minutes: u16) -> String {
-    format!("{:02}:{:02}", minutes / 60, minutes % 60)
-}
-
-fn time_slider(ui: &mut egui::Ui, minutes: &mut u16, range: std::ops::RangeInclusive<u16>, label: &str) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.strong(clock(*minutes));
-    });
-    ui.scope(|ui| {
-        // Leave a physical pixel per quarter-hour plus room for the handle at low DPI.
-        let width = 96.0 / ui.ctx().pixels_per_point() + ui.spacing().interact_size.y;
-        ui.spacing_mut().slider_width = ui.spacing().slider_width.max(width.ceil());
-        // Decimal smart aiming before the 15-minute snap skips times such as 19:00.
-        ui.add(egui::Slider::new(minutes, range).smart_aim(false).step_by(15.0).show_value(false).text(label))
-    }).inner
 }
 
 /// Local day and 15-minute-step minutes of an interval within one day, if the editor can show it.
@@ -274,6 +258,7 @@ impl Tomlook {
         self.event_draft = Some(EventDraft {
             parent: None,
             account: self.calendar_owner.clone(), day, start, end,
+            time_edits: TimeEdits::default(),
             title: String::new(), description: String::new(), category: None,
             private: false, teams: false, travel: false, travel_minutes: 30, focus_title: true,
             attendees: Vec::new(), attendee_input: String::new(), attendee_message: None, people: None,
@@ -818,6 +803,7 @@ impl Tomlook {
         let mut open = true;
         let mut cancel = false;
         let mut confirm = false;
+        let editing_time = draft.time_edits.pending();
         let travel_only = draft.parent.is_some();
         if !travel_only {
             self.poll_editor_lookups(context, &mut draft);
@@ -844,11 +830,13 @@ impl Tomlook {
                     .labelled_by(label.id);
                 if draft.focus_title { title.request_focus(); draft.focus_title = false; }
                 ui.add_space(6.0);
-                if time_slider(ui, &mut draft.start, 0..=1425, &language.text("Start")).changed()
-                    && draft.end <= draft.start {
-                    draft.end = (draft.start + 30).min(1440);
+                if let Some(start) = draft.time_edits.show(ui, language, Field::Start, draft.start) {
+                    draft.start = start;
+                    if draft.end <= start { draft.end = (start + 30).min(1440); }
                 }
-                time_slider(ui, &mut draft.end, 15..=1440, &language.text("End"));
+                if let Some(end) = draft.time_edits.show(ui, language, Field::End, draft.end) {
+                    draft.end = end;
+                }
                 self.attendee_section(ui, &mut draft);
                 let label = ui.label(language.text("Description (optional)"));
                 ui.add(egui::TextEdit::multiline(&mut draft.description).desired_rows(2)
@@ -946,7 +934,8 @@ impl Tomlook {
                 }
                 ui.horizontal(|ui| {
                     let label = if travel_only { "Create travel blocks" } else if invitations { "Create and send invitations" } else { "Create event" };
-                    confirm = ui.add_enabled(ready && value.is_ok(), egui::Button::new(language.text(label))).clicked();
+                    confirm = ui.add_enabled(ready && value.is_ok() && !editing_time && !draft.time_edits.pending(),
+                        egui::Button::new(language.text(label))).clicked();
                     cancel = ui.button(language.text("Back")).clicked();
                 });
             });

@@ -1,7 +1,7 @@
 use super::*;
-use super::event_editor::clock;
 use super::feedback::Panel;
 use super::settings::insight_state;
+use super::time_edit::{Field, TimeEdits};
 
 /// A local `date HH:MM - HH:MM` (with the end date when it differs).
 pub(super) fn time_range(start: &chrono::DateTime<chrono::FixedOffset>, end: &chrono::DateTime<chrono::FixedOffset>) -> String {
@@ -74,6 +74,7 @@ pub(super) struct MeetingActionDraft {
     pub(super) change: tomlook::recommendations::Change,
     calendar_snapshot: Arc<Calendar>,
     unchanged: bool,
+    pub(super) time_edits: TimeEdits,
     time_error: bool,
     undo_id: Option<String>,
 }
@@ -91,10 +92,7 @@ pub(super) fn schedule_of(start: chrono::DateTime<chrono::FixedOffset>, end: chr
 }
 
 pub(super) fn schedule_at(day: NaiveDate, minutes: u16) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    use chrono::TimeZone;
-    let date = day.checked_add_days(chrono::Days::new(u64::from(minutes / 1440)))?;
-    let time = chrono::NaiveTime::from_hms_opt(u32::from(minutes % 1440 / 60), u32::from(minutes % 60), 0)?;
-    Local.from_local_datetime(&date.and_time(time)).single().map(|time| time.fixed_offset())
+    tomlook::event_creation::local_time(day, minutes).ok()
 }
 
 pub(super) fn movable(event: &Event) -> bool {
@@ -153,6 +151,7 @@ impl Tomlook {
             change,
             calendar_snapshot: self.calendar.clone(),
             unchanged: true,
+            time_edits: TimeEdits::default(),
             time_error: false,
             undo_id: None,
         });
@@ -165,6 +164,7 @@ impl Tomlook {
         self.meeting_action = Some(MeetingActionDraft {
             event: event.clone(), account: account.clone(), change: undo.change.clone(),
             calendar_snapshot: self.calendar.clone(), unchanged: true, time_error: false,
+            time_edits: TimeEdits::default(),
             undo_id: Some(record.id.clone()),
         });
         self.preferences_open = false;
@@ -373,6 +373,7 @@ impl Tomlook {
         let mut confirm = false;
         let mut cancel = false;
         let mut confirmed_change = draft.change.clone();
+        let editing_time = draft.time_edits.pending();
         let action = match &draft.change {
             _ if draft.undo_id.is_some() => "Undo change",
             Change::Respond { response, .. } => response.label(),
@@ -421,7 +422,8 @@ impl Tomlook {
                     }
                     Change::Reschedule { start, end } => {
                         ui.label(format!("{}: {}", language.text("Current time"), time_range(&draft.event.start, &draft.event.end)));
-                        let (mut day, mut first, mut last) = schedule_of(*start, *end);
+                        const TIME_ERROR: &str = "Choose an unambiguous local time and a duration of up to 24 hours.";
+                        let (mut day, first, _) = schedule_of(*start, *end);
                         let original_day = day;
                         ui.horizontal(|ui| {
                             if ui.small_button("◀").on_hover_text(language.text("Previous day")).clicked() {
@@ -432,42 +434,41 @@ impl Tomlook {
                                 day = day.succ_opt().unwrap_or(day);
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(language.text("Start"));
-                            ui.strong(clock(first));
-                        });
-                        let move_start = ui.add(egui::Slider::new(&mut first, 0..=1439).show_value(false)
-                            .text(language.text("Start"))).changed();
-                        ui.horizontal(|ui| {
-                            ui.label(language.text("End"));
-                            ui.strong(clock(last % 1440));
-                            if last >= 1440 { ui.label(language.date(end.with_timezone(&Local).date_naive(), true)); }
-                        });
-                        let end_limit = 1440.max(last);
-                        let resize = ui.add(egui::Slider::new(&mut last, 0..=end_limit).show_value(false)
-                            .text(language.text("End"))).changed();
-                        if day != original_day || move_start || resize {
+                        let moved = draft.time_edits.show(ui, language, Field::Start, first);
+                        if day != original_day || moved.is_some() {
                             use chrono::TimeZone;
-                            let candidate = if resize {
-                                schedule_at(day, (last + 7) / 15 * 15).map(|new_end| (*start, new_end))
+                            let candidate = if let Some(minutes) = moved {
+                                schedule_at(day, minutes)
                             } else {
-                                let new_start = if move_start {
-                                    schedule_at(day, ((first + 7) / 15 * 15).min(1425))
-                                } else {
-                                    Local.from_local_datetime(&day.and_time(start.with_timezone(&Local).time()))
-                                        .single().map(|time| time.fixed_offset())
-                                };
-                                new_start.map(|at| (at, at + (*end - *start)))
+                                Local.from_local_datetime(&day.and_time(start.with_timezone(&Local).time()))
+                                    .single().map(|time| time.fixed_offset())
                             };
-                            draft.time_error = true;
-                            if let Some((new_start, new_end)) = candidate.filter(|(s, e)| e > s && *e - *s <= chrono::Duration::days(1)) {
-                                *start = new_start;
-                                *end = new_end.with_timezone(&Local).fixed_offset();
+                            let duration = *end - *start;
+                            if let Some(at) = candidate && duration > chrono::Duration::zero() && duration <= chrono::Duration::days(1) {
+                                *end = (at + duration).with_timezone(&Local).fixed_offset();
+                                *start = at;
                                 draft.time_error = false;
+                            } else if let Some(minutes) = moved {
+                                draft.time_edits.reject(Field::Start, minutes, TIME_ERROR);
+                            } else {
+                                draft.time_error = true;
+                            }
+                        }
+                        let (day, _, last) = schedule_of(*start, *end);
+                        let field = Field::MeetingEnd(end.with_timezone(&Local).date_naive());
+                        if let Some(minutes) = draft.time_edits.show(ui, language, field, last) {
+                            if let Some(at) = schedule_at(day, minutes)
+                                .filter(|at| *at > *start && *at - *start <= chrono::Duration::days(1))
+                            {
+                                *end = at;
+                                draft.time_error = false;
+                            } else {
+                                let displayed = if minutes > last && minutes.is_multiple_of(1440) { 1440 } else { minutes % 1440 };
+                                draft.time_edits.reject(field, displayed, TIME_ERROR);
                             }
                         }
                         if draft.time_error {
-                            ui.colored_label(ui.visuals().error_fg_color, language.text("Choose an unambiguous local time and a duration of up to 24 hours."));
+                            ui.colored_label(ui.visuals().error_fg_color, language.text(TIME_ERROR));
                         }
                         ui.label(format!("{}: {}", language.text("New time"), time_range(start, end)));
                         if draft.event.attendee_count() > 0 {
@@ -555,7 +556,8 @@ impl Tomlook {
                 if let Err(error) = &validation && !untouched { ui.label(language.text(error)); }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    confirm = ui.add_enabled(unchanged && !draft.time_error && validation.is_ok() && self.workiq_ready && self.ai.is_some(),
+                    confirm = ui.add_enabled(unchanged && !draft.time_error && !editing_time && !draft.time_edits.pending()
+                        && validation.is_ok() && self.workiq_ready && self.ai.is_some(),
                         egui::Button::new(language.text(if matches!(draft.change, Change::Delete) { "Delete" } else { action }))).clicked();
                     cancel = ui.button(language.text("Back")).clicked();
                 });

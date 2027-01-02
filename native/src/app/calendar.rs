@@ -84,7 +84,9 @@ impl Tomlook {
                     || memory.had_focus_last_frame(Id::new("assistant-question"))
             });
         if !slash_menu && consume(Modifiers::NONE, Key::Escape) {
-            if self.event_draft.take().is_some()
+            if self.event_draft.as_mut().is_some_and(|draft| draft.time_edits.cancel())
+                || self.meeting_action.as_mut().is_some_and(|draft| draft.time_edits.cancel())
+                || self.event_draft.take().is_some()
                 || self.invitations.bulk.take().is_some()
                 || self.blocker_release.take().is_some()
                 || self.find_time.take().is_some()
@@ -1400,7 +1402,7 @@ impl Tomlook {
                 painter.rect_filled(preview, 4, self.accent().gamma_multiply(0.25));
                 painter.rect_stroke(preview, 4, Stroke::new(1.5, self.accent()), egui::StrokeKind::Inside);
                 painter.text(preview.left_top() + Vec2::new(6.0, 3.0), egui::Align2::LEFT_TOP,
-                    format!("{} - {}", event_editor::clock(drag.start), event_editor::clock(drag.end)),
+                    format!("{} - {}", time_edit::clock(drag.start), time_edit::clock(drag.end)),
                     egui::FontId::proportional(11.0), ui.visuals().strong_text_color());
             }
         } else if let Some(pos) = hover

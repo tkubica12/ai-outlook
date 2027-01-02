@@ -1155,8 +1155,8 @@ fn moving_only_the_day_preserves_short_and_overnight_meetings() {
         let (mut app, commands, _, _) = task_fixture(tomlook::i18n::Language::En);
         let mut event = tomlook::calendar::fixture(1).remove(0);
         event.is_all_day = false;
-        event.start = meeting::schedule_at(day, minute).unwrap();
-        event.end = event.start + chrono::Duration::minutes(duration);
+        event.start = meeting::schedule_at(day, minute).unwrap() + chrono::Duration::seconds(17);
+        event.end = event.start + chrono::Duration::minutes(duration) + chrono::Duration::seconds(8);
         event.extra.insert("type".into(), "singleInstance".into());
         event.extra.insert("isOrganizer".into(), true.into());
         let change = tomlook::recommendations::Change::Reschedule { start: event.start, end: event.end };
@@ -1284,49 +1284,290 @@ fn event_time_selection_ignores_existing_cards_and_lost_focus() {
     assert!(app.time_drag.is_none());
 }
 
+fn time_fixture(moving: bool, first: u16, last: u16) -> (Tomlook, mpsc::Receiver<Command>) {
+    let day = NaiveDate::from_ymd_opt(2027, 1, 8).unwrap();
+    let (mut app, commands, _, _) = task_fixture(tomlook::i18n::Language::En);
+    app.workiq_ready = true;
+    if !moving {
+        app.open_event_draft(day, first, last);
+        app.event_draft.as_mut().unwrap().title = "Test appointment".into();
+        return (app, commands);
+    }
+    let mut event = tomlook::calendar::fixture(1).remove(0);
+    event.title = "Test appointment".into();
+    event.is_all_day = false;
+    event.start = meeting::schedule_at(day, first).unwrap();
+    event.end = meeting::schedule_at(day, last).unwrap();
+    event.extra.insert("type".into(), "singleInstance".into());
+    event.extra.insert("isOrganizer".into(), true.into());
+    app.calendar = Arc::new(Calendar::build(vec![event.clone()], [day].into(), vec![]).unwrap());
+    let change = tomlook::recommendations::Change::Reschedule { start: event.start, end: event.end };
+    app.choose_meeting_action(event, change);
+    (app, commands)
+}
+
+fn dialog_times(app: &Tomlook) -> (u16, u16) {
+    if let Some(draft) = &app.event_draft { return (draft.start, draft.end); }
+    let tomlook::recommendations::Change::Reschedule { start, end } =
+        app.meeting_action.as_ref().unwrap().change else { panic!("Expected a move preview") };
+    let (_, start, end) = meeting::schedule_of(start, end);
+    (start, end)
+}
+
+fn time_dialog(app: &mut Tomlook, ui: &mut egui::Ui) {
+    app.style(ui.ctx());
+    app.shortcuts(ui.ctx());
+    app.meeting_action_dialog(ui.ctx());
+    app.event_creation_dialog(ui.ctx());
+}
+
+fn press(key: Key) -> Vec<egui::Event> {
+    [true, false].map(|pressed| egui::Event::Key {
+        key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+    }).into()
+}
+
+fn type_time(ctx: &egui::Context, app: &mut Tomlook, displayed: &str, replacement: &str) {
+    click_text(ctx, app, &time_dialog, displayed);
+    for digit in replacement.chars() {
+        draw_with(ctx, app, vec![egui::Event::Text(digit.to_string())], &time_dialog);
+    }
+}
+
 #[test]
-fn new_event_mouse_drag_reaches_every_quarter_hour_on_both_sliders() {
-    for scale in [1.0, 1.5] {
-        let (mut app, _, _) = assistant_fixture();
-        app.open_event_draft(NaiveDate::from_ymd_opt(2027, 1, 8).unwrap(), 1155, 1380);
+fn time_sliders_reach_every_quarter_by_mouse_and_step_from_click_focus() {
+    for (moving, scale, width, rail_width) in [
+        (true, 1.5, 563.0, 100.0), (false, 1.5, 800.0, 100.0),
+        (true, 1.0, 563.0, 100.0), (false, 1.0, 800.0, 100.0),
+        (true, 1.0, 1366.0, 176.0), (false, 1.5, 1920.0, 176.0),
+    ] {
+        let (mut app, commands) = time_fixture(moving, 1155, 1380);
         let context = egui::Context::default();
+        let theme = if app.preferences.dark { egui::Theme::Dark } else { egui::Theme::Light };
+        context.style_mut_of(theme, |style| style.spacing.slider_width = rail_width);
         let draw = |app: &mut Tomlook, events| {
             let mut input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1366.0, 1000.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width / scale, 1000.0))),
                 events, ..Default::default()
             };
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
-            let mut output = context.run_ui(input, |ui| app.event_creation_dialog(ui.ctx()));
+            let mut output = context.run_ui(input, |ui| time_dialog(app, ui));
             output.textures_delta.clear();
             output
         };
-        draw(&mut app, vec![]);
-        draw(&mut app, vec![]);
-        let output = draw(&mut app, vec![]);
-        let rails = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Rect(r) if r.rect.height() == 8.0 && r.rect.width() >= 96.0 => Some(r.rect),
-            _ => None,
-        }).collect::<Vec<_>>();
-        assert_eq!(rails.len(), 2);
-        for (index, rail) in rails.into_iter().enumerate() {
-            let point = |x: i32| egui::pos2(x as f32 / scale, (rail.center().y * scale).round() / scale);
+        let anchor = app.anchor;
+        let rails = |app: &mut Tomlook| {
+            for _ in 0..5 { draw(app, vec![]); }
+            let output = draw(app, vec![]);
+            let rails = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.rect.height() == 8.0 && r.rect.width() >= 96.0 => Some(r.rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(rails.len(), 2);
+            rails
+        };
+        for index in 0..2 {
             let button = |pos, pressed| egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
             };
+            let center = rails(&mut app)[index].center();
+            let pos = egui::pos2((center.x * scale).round() / scale, (center.y * scale).round() / scale);
+            for pressed in [true, false] {
+                draw(&mut app, vec![egui::Event::PointerMoved(pos), button(pos, pressed)]);
+            }
+            let (start, end) = dialog_times(&app);
+            draw(&mut app, press(Key::ArrowLeft));
+            assert_eq!(dialog_times(&app), if index == 0 {
+                (start - 15, if moving { end - 15 } else { end })
+            } else { (start, end - 15) }, "moving {moving}, slider {index}, scale {scale}, width {width}");
+            draw(&mut app, press(Key::ArrowRight));
+            assert_eq!(dialog_times(&app), (start, end));
+
+            let rail = rails(&mut app)[index];
+            let point = |x: i32| egui::pos2(x as f32 / scale, (rail.center().y * scale).round() / scale);
             let left = (rail.left() * scale).ceil() as i32;
             let right = (rail.right() * scale).ceil() as i32 - 1;
             let mut seen = BTreeSet::new();
-            for x in left..=right {
+            // Finish Start at midnight so all 96 End values are valid, including 24:00.
+            for x in (left..=right).rev() {
                 let mut events = vec![egui::Event::PointerMoved(point(x))];
-                if x == left { events.push(button(point(x), true)); }
+                if x == right { events.push(button(point(x), true)); }
                 draw(&mut app, events);
-                let draft = app.event_draft.as_ref().unwrap();
-                seen.insert(if index == 0 { draft.start } else { draft.end });
+                let (start, end) = dialog_times(&app);
+                if moving && index == 0 {
+                    assert_eq!(end - start, 225);
+                    if start == 1140 { assert_eq!(end, 1365, "19:00–22:45"); }
+                }
+                seen.insert(if index == 0 { start } else { end });
             }
-            draw(&mut app, vec![button(point(right), false)]);
+            draw(&mut app, vec![button(point(left), false)]);
             let first = if index == 0 { 0 } else { 15 };
-            assert_eq!(seen, (0..96).map(|step| first + step * 15).collect(), "slider {index}, scale {scale}");
+            assert_eq!(seen, (0..96).map(|step| first + step * 15).collect(),
+                "moving {moving}, slider {index}, scale {scale}, width {width}");
         }
+        assert_eq!(app.anchor, anchor);
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn time_input_clicking_end_commits_start_without_restoring_the_previous_end() {
+    let (mut app, commands) = time_fixture(true, 1155, 1380);
+    let ctx = egui::Context::default();
+    settled(&ctx, &mut app, &time_dialog);
+    type_time(&ctx, &mut app, "19:15", "19:00");
+    click_text(&ctx, &mut app, &time_dialog, "23:00");
+    let text = settled(&ctx, &mut app, &time_dialog);
+    assert!(text.lines().any(|line| line == "22:45"), "{text}");
+    draw_with(&ctx, &mut app, press(Key::Enter), &time_dialog);
+    assert_eq!(dialog_times(&app), (1140, 1365));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn time_input_commits_only_the_field_and_tab_steps_from_precise_minutes() {
+    use tomlook::i18n::Language;
+    for (moving, language) in [(true, Language::En), (false, Language::Cs)] {
+        let (mut app, commands) = time_fixture(moving, 1155, 1380);
+        app.preferences.language = language;
+        let ctx = egui::Context::default();
+        let confirm = language.text(if moving { "Change meeting time" } else { "Create event" });
+        let key = |app: &mut Tomlook, key| draw_with(&ctx, app, press(key), &time_dialog);
+        settled(&ctx, &mut app, &time_dialog);
+        type_time(&ctx, &mut app, "19:15", "1900");
+        assert_eq!(dialog_times(&app), (1155, 1380));
+        key(&mut app, Key::Enter);
+        assert_eq!(dialog_times(&app), (1140, if moving { 1365 } else { 1380 }));
+
+        type_time(&ctx, &mut app, "19:00", "19:07");
+        key(&mut app, Key::Tab);
+        let end = if moving { 1372 } else { 1380 };
+        assert_eq!(dialog_times(&app), (1147, end));
+        key(&mut app, Key::ArrowLeft);
+        assert_eq!(dialog_times(&app), (1132, if moving { end - 15 } else { end }));
+        key(&mut app, Key::ArrowRight);
+        assert_eq!(dialog_times(&app), (1147, end));
+        type_time(&ctx, &mut app, &time_edit::clock(end), "2302");
+        key(&mut app, Key::Tab);
+        key(&mut app, Key::ArrowRight);
+        assert_eq!(dialog_times(&app), (1147, 1397));
+        key(&mut app, Key::ArrowLeft);
+        settled(&ctx, &mut app, &time_dialog);
+        assert_eq!(dialog_times(&app), (1147, 1382));
+
+        type_time(&ctx, &mut app, "19:07", "930");
+        key(&mut app, Key::Escape);
+        assert_eq!(dialog_times(&app), (1147, 1382));
+        type_time(&ctx, &mut app, "23:02", "24:01");
+        key(&mut app, Key::Enter);
+        let text = settled(&ctx, &mut app, &time_dialog);
+        assert!(text.contains("24:01") && text.contains(language.text("Enter a time such as 930 or 19:00.").as_ref()), "{text}");
+        click_text(&ctx, &mut app, &time_dialog, &confirm);
+        assert!(commands.try_recv().is_err());
+        key(&mut app, Key::Escape);
+        assert_eq!(dialog_times(&app), (1147, 1382));
+
+        type_time(&ctx, &mut app, "19:07", "930");
+        click_text(&ctx, &mut app, &time_dialog, &confirm);
+        assert_eq!(dialog_times(&app), (570, if moving { 805 } else { 1382 }));
+        assert!(commands.try_recv().is_err(), "Leaving the field must not approve the draft");
+        click_text(&ctx, &mut app, &time_dialog, &confirm);
+        let (start, end) = match commands.try_recv().unwrap() {
+            Command::ConfirmMeetingAction { change: tomlook::recommendations::Change::Reschedule { start, end }, .. } if moving => (start, end),
+            Command::CreateEvents { draft, .. } if !moving => (draft.start, draft.end),
+            _ => panic!("Expected just the selected change"),
+        };
+        let (_, start, end) = meeting::schedule_of(start, end);
+        assert_eq!((start, end), (570, if moving { 805 } else { 1382 }));
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn time_input_keeps_overnight_dates_and_rejects_invalid_resizes() {
+    let (mut app, commands) = time_fixture(true, 1147, 1382);
+    let ctx = egui::Context::default();
+    let key = |app: &mut Tomlook, key| draw_with(&ctx, app, press(key), &time_dialog);
+    settled(&ctx, &mut app, &time_dialog);
+    assert_eq!(dialog_times(&app), (1147, 1382));
+    type_time(&ctx, &mut app, "19:07", "2307");
+    key(&mut app, Key::Enter);
+    assert_eq!(dialog_times(&app), (1387, 1622));
+    type_time(&ctx, &mut app, "03:02", "0:05");
+    key(&mut app, Key::Tab);
+    assert_eq!(dialog_times(&app), (1387, 1445));
+    key(&mut app, Key::ArrowLeft);
+    assert_eq!(dialog_times(&app), (1387, 1430));
+    key(&mut app, Key::ArrowRight);
+    assert_eq!(dialog_times(&app), (1387, 1445));
+    type_time(&ctx, &mut app, "00:05", "23:59");
+    key(&mut app, Key::Enter);
+    let text = settled(&ctx, &mut app, &time_dialog);
+    assert!(text.contains("23:59") && text.contains("duration of up to 24 hours"), "{text}");
+    click_text(&ctx, &mut app, &time_dialog, "Change meeting time");
+    assert!(commands.try_recv().is_err());
+    key(&mut app, Key::Escape);
+    assert_eq!(dialog_times(&app), (1387, 1445));
+    key(&mut app, Key::Escape);
+    assert!(app.meeting_action.is_none());
+}
+
+#[test]
+fn time_input_allows_exact_day_edges_and_midnight_only_as_an_end() {
+    let (mut app, commands) = time_fixture(false, 0, 15);
+    let ctx = egui::Context::default();
+    let enter = |app: &mut Tomlook| draw_with(&ctx, app, press(Key::Enter), &time_dialog);
+    settled(&ctx, &mut app, &time_dialog);
+    type_time(&ctx, &mut app, "00:15", "005");
+    enter(&mut app);
+    settled(&ctx, &mut app, &time_dialog);
+    assert_eq!(dialog_times(&app), (0, 5));
+    type_time(&ctx, &mut app, "00:05", "2400");
+    enter(&mut app);
+    type_time(&ctx, &mut app, "00:00", "23:59");
+    enter(&mut app);
+    settled(&ctx, &mut app, &time_dialog);
+    assert_eq!(dialog_times(&app), (1439, 1440));
+    type_time(&ctx, &mut app, "23:59", "24:00");
+    click_text(&ctx, &mut app, &time_dialog, "Create event");
+    assert!(settled(&ctx, &mut app, &time_dialog).contains("Enter a time"));
+    click_text(&ctx, &mut app, &time_dialog, "Create event");
+    assert_eq!(dialog_times(&app), (1439, 1440));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn time_input_respects_local_clock_changes_and_elapsed_duration() {
+    use chrono::{Duration, TimeZone};
+    use tomlook::recommendations::Change;
+    // The same test also runs on machines outside the European DST rules.
+    for (month, date) in [(3, 28), (10, 31)] {
+        let day = NaiveDate::from_ymd_opt(2027, month, date).unwrap();
+        let (mut app, commands) = time_fixture(true, 1155, 1380);
+        let start = meeting::schedule_at(day, 727).unwrap() + Duration::seconds(17);
+        let duration = Duration::hours(4) + Duration::seconds(31);
+        app.meeting_action.as_mut().unwrap().change = Change::Reschedule { start, end: start + duration };
+        let ctx = egui::Context::default();
+        settled(&ctx, &mut app, &time_dialog);
+        for hour in [0, 2] {
+            let before = app.meeting_action.as_ref().unwrap().change.clone();
+            let clock = time_edit::clock(dialog_times(&app).0);
+            type_time(&ctx, &mut app, &clock, &format!("{hour}:30"));
+            draw_with(&ctx, &mut app, press(Key::Enter), &time_dialog);
+            let text = settled(&ctx, &mut app, &time_dialog);
+            let change = &app.meeting_action.as_ref().unwrap().change;
+            if let Some(at) = Local.from_local_datetime(&day.and_hms_opt(hour, 30, 0).unwrap()).single() {
+                let end = (at + duration).fixed_offset();
+                assert_eq!(change, &Change::Reschedule { start: at.fixed_offset(), end });
+                assert!(text.contains(&format!("New time: {}", meeting::time_range(&at.fixed_offset(), &end))));
+            } else {
+                assert_eq!(change, &before);
+                assert!(text.contains("unambiguous local time"));
+                click_text(&ctx, &mut app, &time_dialog, "Change meeting time");
+                draw_with(&ctx, &mut app, press(Key::Escape), &time_dialog);
+            }
+        }
+        assert!(commands.try_recv().is_err());
     }
 }
 

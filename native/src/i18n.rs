@@ -729,6 +729,8 @@ Vrať stručný závěr, datovaný seznam rezervací a finálních pozvánek, d�
     ("Event title", "Název události"),
     ("Start", "Začátek"),
     ("End", "Konec"),
+    ("Enter a time such as 930 or 19:00.", "Zadejte čas, například 930 nebo 19:00."),
+    ("Use the left and right arrow keys for 15-minute steps.", "Šipkami vlevo a vpravo posunete čas o 15 minut."),
     (
         "Local time; 15-minute steps. 24:00 is the next midnight.",
         "Místní čas, kroky po 15 minutách. 24:00 je půlnoc následujícího dne.",
@@ -4409,6 +4411,7 @@ mod tests {
             include_str!("app/settings.rs"),
             include_str!("app/setup.rs"),
             include_str!("app/tasks.rs"),
+            include_str!("app/time_edit.rs"),
             include_str!("app/weekly.rs"),
             include_str!("ask.rs"),
         ];

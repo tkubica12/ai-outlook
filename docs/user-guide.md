@@ -173,17 +173,27 @@ with the reason on hover.
 
 **Editing meetings you organize.** For your own timed meetings and BLOCKERs
 (single events, occurrences, exceptions), the detail pane shows a pencil next
-to the title (rename) and next to the time (change day, start and end in
-15-minute steps). In the calendar you can also drag such a meeting to another
-time or day column, or drag its top or bottom edge to change start or end;
-Escape cancels the drag. Each change opens a confirmation first; only the
+to the title (rename) and next to the time (change day, start or end).
+In the calendar you can also drag such a meeting to another time or day
+column, or drag its top or bottom edge to change start or end. A drag snaps
+the moved start or resized edge, not the other edge. **Esc** cancels the
+drag. Each change opens a confirmation first; only the
 changed time or title is written, attendees receive the update, and moving
 one occurrence turns it into an exception. Meetings organized by others,
 all-day events and meetings longer than a day cannot be dragged. Editing the
-description stays in Outlook. Changing only the day preserves the original
-start time and elapsed duration, including overnight meetings. A drag snaps
-the moved start or resized edge, not the other edge. The time editor does
-not support meetings longer than 24 hours or ambiguous or missing local times.
+description stays in Outlook. In **Change meeting time**, changing **Start**
+or the day preserves the elapsed duration, including overnight. Moving
+19:15–23:00 to 19:00 makes the new end 22:45. Change **End** to resize the
+meeting instead. Changing only the day also preserves the original start
+time. The editor rejects durations over 24 hours and ambiguous or missing
+local times.
+
+**Entering a time.** In both **Change meeting time** and **New event**, drag
+either slider to a quarter hour, or focus it by clicking or pressing **Tab**
+and use **←** or **→** to move 15 minutes at a time. For exact minutes, click
+the displayed time and type `930`, `1900` or `19:07`. **Enter** or leaving
+the field applies just that time; **Esc** discards the edit. Correct or
+discard an invalid entry before confirming the whole change separately.
 
 **Settings → Change history** lists applied edits for the current calendar.
 **Undo** opens a new confirmation for an unchanged meeting after a verified
@@ -224,9 +234,9 @@ categories, **Private** (also selects your existing personal category),
 default 30, uncategorized, never with attendees or Teams). Cached conflicts
 and unsynchronized days are shown as warnings. Private uses Outlook's private
 sensitivity, which delegates with permission can still read; all parts of a
-private event, including travel blocks, are private. Both **Start** and **End**
-move in 15-minute steps. Drag either slider or focus it and use the left and
-right arrow keys for one step at a time.
+private event, including travel blocks, are private. For **Start** and **End**,
+use the sliders or arrow keys in 15-minute steps, or click a time to type
+exact minutes. Use `24:00` for an event ending at the next midnight.
 
 **Attendees:** type a name or e-mail. Suggestions come from people you meet
 and, when WorkIQ is connected, a read-only directory search. Each attendee is
